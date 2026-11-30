@@ -443,7 +443,7 @@ public actor NoteStationClient {
         let attempt = generation
         let listed = try await notes()
         try requireValidationConnection(attempt)
-        guard let current = listed.first(where: { $0.id == noteID }) else { return }
+        guard let current = listed.first(where: { $0.id == noteID }) else { throw SyncError.trashUncertain }
         guard current.isTrashed else { throw NoteStationError.invalidArgument(coreText("Only notes in the Trash can be permanently deleted")) }
         guard current.version == baseVersion else { throw NoteStationError.versionConflict }
         do {

@@ -46,6 +46,7 @@ import {
 import { AppIcon } from "./AppIcon";
 import {
   ApiFailure,
+  apiErrorMessage,
   WebConnectionError,
   backgroundRead,
   errorText,
@@ -183,6 +184,11 @@ type Draft = {
   review_required?: boolean;
   recovery_acknowledged?: boolean;
   resume_paused?: boolean;
+  sync_issue?: "conflict" | "safe";
+  sync_error?: string;
+  trash_observed?: boolean;
+  trash_version?: string;
+  local_trash?: boolean;
   key: string;
   title: string;
   initialTitle?: string;
@@ -327,18 +333,20 @@ function readRoute(): Route {
     note: q.get("note"),
     compose: q.get("new") === "1",
     filter: q.get("f") ?? undefined,
+    ...(q.get("draft") ? {draft: q.get("draft")!} : {}),
   };
 }
 
 function writeRoute(route: Route, index: number, replace = false, location?: Location, scope?: string): void {
   const url = new URL(window.location.href);
-  for (const key of ["s", "n", "note", "new", "f"])
+  for (const key of ["s", "n", "note", "new", "f", "draft"])
     url.searchParams.delete(key);
   if (route.shelf !== null) url.searchParams.set("s", route.shelf);
   if (route.notebook) url.searchParams.set("n", route.notebook);
   if (route.note) url.searchParams.set("note", route.note);
   if (route.filter) url.searchParams.set("f", route.filter);
   if (route.compose) url.searchParams.set("new", "1");
+  if (route.draft) url.searchParams.set("draft", route.draft);
   window.history[replace ? "replaceState" : "pushState"](
     { ...window.history.state, __synonote_index: index, __synonote_location: location, __synonote_scope: scope },
     "",
@@ -369,6 +377,51 @@ function draftStore(key: string, draft: Draft): void {
   } catch {
     /* Keep the in-memory edit. */
   }
+}
+
+type StoredDraft = { storageKey: string; draft: Draft; archived: boolean };
+
+function readStoredDrafts(prefix: string): StoredDraft[] {
+  const entries: StoredDraft[] = [];
+  try {
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const storageKey = sessionStorage.key(i);
+      if (!storageKey?.startsWith(prefix)) continue;
+      const draft = draftRead(storageKey);
+      if (typeof draft?.key !== "string") continue;
+      const primary = prefix + draft.key;
+      if (storageKey === primary || storageKey.startsWith(primary + ":held:"))
+        entries.push({storageKey, draft, archived: storageKey !== primary});
+    }
+  } catch {
+    /* Storage can be unavailable. */
+  }
+  return entries;
+}
+
+function draftIsLocalOnly(draft: Draft): boolean {
+  return (draft.key.startsWith("new:") || draft.local_trash === true && draft.key.startsWith("local-trash:")) && !!draft.client_request_id && !draft.create_sent &&
+    !draft.review_required && !draft.pending_upload_ids?.length && !draft.version;
+}
+
+function draftIssue({draft, archived}: StoredDraft): string {
+  if (archived) return t("workspace.savedDraftCopy");
+  if (draft.sync_issue === "conflict") return t("workspace.syncConflict");
+  if (draft.review_required) return t("workspace.syncVerificationRequired");
+  const error = draft.sync_error && apiErrorMessage(draft.sync_error);
+  if (error) return error;
+  return draft.sync_issue ? t("workspace.syncRetryRequired") : t("workspace.checkRequired");
+}
+
+function nasStatusUnavailable(error: unknown): boolean {
+  return error instanceof WebConnectionError ||
+    error instanceof ApiFailure && ["NAS_UNAVAILABLE", "NAS_ADDRESS_BLOCKED", "TRASH_STATUS_UNAVAILABLE",
+      "NOTE_NOT_FOUND"].includes(error.code);
+}
+
+function pendingTrashWrite(operations: WriteOperation[], noteId: string): boolean {
+  return operations.some(op => op.status === "pending" &&
+    (op.note_id === noteId || op.target === noteId || op.target === "library:notebook-delete"));
 }
 
 function draftFromNote(note: NoteDetail, key: string): Draft {
@@ -443,6 +496,8 @@ export function Workspace({
   const nasFailureGeneration = useRef(0);
   const [noteError, setNoteError] = useState<string | DisplayError>("");
   const [noteActionNotice, setNoteActionNotice] = useState("");
+  const [unavailableTrashId, setUnavailableTrashId] = useState<string>();
+  const [archiveCheck, setArchiveCheck] = useState<{key:string; result:string}>();
   const [detail, setDetail] = useState<NoteDetail | null>(null);
   const [formatHistory, setFormatHistory] = useState<FormattedHistory>();
   const [formatSelection,setFormatSelection] = useState<ReturnType<typeof formattedSelection>>();
@@ -555,10 +610,17 @@ export function Workspace({
   useEffect(() => {
     setPreviewLine(undefined);
     setNoteActionNotice("");
+    setUnavailableTrashId(undefined);
     setFormatHistory(undefined);
     setFormatSelection(undefined);
   }, [activeKey]);
   const activeDraftKey = activeKey ? draftPrefix + activeKey : null;
+  const storedDrafts = readStoredDrafts(draftPrefix);
+  const heldDrafts = storedDrafts.filter(entry => !entry.draft.local_trash &&
+    (entry.archived || entry.draft.review_required || entry.draft.resume_paused || entry.draft.sync_issue));
+  const localTrash = storedDrafts.filter(entry => !entry.archived && entry.draft.local_trash && draftIsLocalOnly(entry.draft));
+  const selectedStored = route.draft && (route.filter === "trash" ? localTrash : heldDrafts.filter(entry => entry.archived))
+    .find(entry => entry.storageKey === draftPrefix + route.draft) || undefined;
   const original = detail && !route.compose ? detail : null;
   const dirty = !!(
     draft &&
@@ -639,7 +701,8 @@ export function Workspace({
     });
   }, [changeActiveDraft]);
 
-  const queue = useUploadQueue(uploads, session.csrf_token, !!(route.compose && saving), reviewingUploads, patchUpload);
+  const queue = useUploadQueue(uploads, session.csrf_token,
+    !!(route.compose && saving || detail?.trashed || draft?.sync_issue), reviewingUploads, patchUpload);
   const canAttachFormatted = !!(editing && !reviewingUploads && !route.compose && detail?.html_text_preview &&
     !detail.locked && !detail.trashed && draft?.key === activeKey && draft.text_changes !== undefined);
   const canAttach = canAttachFormatted || !!(editing && !reviewingUploads && draft?.key === activeKey &&
@@ -865,8 +928,8 @@ export function Workspace({
     const version = background ? listRequestVersion.current : ++listRequestVersion.current;
     const mutation = listMutationVersion.current;
     // A background snapshot must not replace a newer foreground load or local write.
-    const isCurrent = () => version === listRequestVersion.current &&
-      (!background || (!background.aborted && !writeInFlight.current && mutation === listMutationVersion.current));
+    const isCurrent = () => version === listRequestVersion.current && mutation === listMutationVersion.current &&
+      (!background || (!background.aborted && !writeInFlight.current));
     const controller = new AbortController();
     const {signal} = controller;
     const abort = () => controller.abort();
@@ -880,6 +943,14 @@ export function Workspace({
         read<{ notes: NoteSummary[] }>("/api/notes"),
       ]);
       if (!isCurrent()) return;
+      const states = new Map(all.notes.map(note => [`note:${note.id}`, note]));
+      for (const entry of readStoredDrafts(draftPrefix)) {
+        const summary = states.get(entry.draft.key);
+        if (entry.archived || !summary) continue;
+        const trashVersion = summary.trashed ? summary.version : undefined;
+        if (!!entry.draft.trash_observed !== summary.trashed || entry.draft.trash_version !== trashVersion)
+          draftStore(entry.storageKey, {...entry.draft, trash_observed:summary.trashed, trash_version:trashVersion});
+      }
       setNotebooks(books.notebooks);
       setNotes(all.notes);
       setLibraryReady(true);
@@ -896,7 +967,7 @@ export function Workspace({
       abort();
       if (!background && version === listRequestVersion.current) setListLoading(false);
     }
-  }, [handleError, markNasUnavailable]);
+  }, [draftPrefix, handleError, markNasUnavailable]);
 
   const loadPending = useCallback(async () => {
     try {
@@ -1061,6 +1132,7 @@ export function Workspace({
       // Legacy compose drafts must also receive a durable key before a request.
       if (!initial.client_request_id) initial.client_request_id = requestId();
       setDraft(initial); setEditing(true); setViewMode("split");
+      if (initial.sync_issue) setSaveFailure(initial.sync_issue);
       if (initial.review_required) {
         setSaveFailure("uncertain");
         void recoverCreate(initial, activeDraftKey, () => active);
@@ -1087,21 +1159,23 @@ export function Workspace({
         if (
           saved &&
           saved.key === activeKey &&
-          saved.notebook_id === note.notebook_id &&
-          (note.editable || !!note.html_text_preview || writeInProgress(note) || saved.review_required)
+          (saved.notebook_id === note.notebook_id || saved.review_required || saved.sync_issue || note.trashed) &&
+          (note.editable || !!note.html_text_preview || writeInProgress(note) || saved.review_required || saved.sync_issue || note.trashed)
         ) {
           const staged = writeInProgress(note);
-          const restored = {...saved, review_required: staged || saved.review_required,
+          const restored = {...saved, trash_observed:note.trashed, trash_version:note.trashed ? note.version : undefined, review_required: staged || saved.review_required,
             attachments: restoreUploads(saved.attachments, staged || saved.review_required)};
           // Persist the recovery latch immediately, including older drafts that
           // predate the preflight review marker.
-          if (staged) draftStore(activeDraftKey, restored);
+          if (staged || !!saved.trash_observed !== note.trashed || saved.trash_version !== restored.trash_version)
+            draftStore(activeDraftKey, restored);
           setDraft(restored);
+          if (restored.sync_issue) setSaveFailure(restored.sync_issue);
           if (restored.review_required) {
             setSaveFailure("uncertain");
             if (saved.recovery_acknowledged) { setRecoveredDetail(note); setCompare(note); }
           }
-          setEditing(!staged && (note.editable || !!note.html_text_preview));
+          setEditing(!staged && !note.trashed && (note.editable || !!note.html_text_preview));
           setViewMode("split");
           setMessage(t("workspace.restoredDraftSavedThisTab"));
         } else {
@@ -1110,7 +1184,11 @@ export function Workspace({
         }
       })
       .catch((error) => {
-        if (active) handleError(error, setNoteError);
+        if (!active) return;
+        const saved = draftRead(activeDraftKey);
+        if (saved?.key === activeKey) setDraft(saved);
+        if (route.note && nasStatusUnavailable(error)) setUnavailableTrashId(route.note);
+        handleError(error, setNoteError);
       })
       .finally(() => {
         if (active) setNoteLoading(false);
@@ -1178,12 +1256,15 @@ export function Workspace({
       draft &&
       activeDraftKey &&
       draft.key === activeKey &&
-      (editing || draft.review_required) &&
-      (dirty || draft.review_required || draft.resume_paused || hasStagedUploads)
+      (editing || draft.review_required || draft.sync_issue) &&
+      (dirty || draft.review_required || draft.resume_paused || draft.sync_issue || hasStagedUploads)
     ) {
-      draftStore(activeDraftKey, draft);
+      const stored = draftRead(activeDraftKey);
+      draftStore(activeDraftKey, stored?.trash_observed !== undefined
+        ? {...draft, trash_observed:stored.trash_observed, trash_version:stored.trash_version} : draft);
     } else if (draft && activeDraftKey && draft.key === activeKey &&
-      !dirty && !saving && !draft.review_required && !draft.resume_paused && !hasStagedUploads && (route.compose || detail)) {
+      !dirty && !saving && !draft.review_required && !draft.resume_paused && !draft.sync_issue &&
+      !hasStagedUploads && (route.compose || (detail && !detail.trashed))) {
       draftDelete(activeDraftKey);
     }
   }, [activeKey, activeDraftKey, draft, dirty, editing, saving, detail, route.compose, hasStagedUploads]);
@@ -1212,7 +1293,7 @@ export function Workspace({
       sortNotes(
         notes.filter((note) => {
           const book = notebookById.get(note.notebook_id);
-          if (route.filter === "trash" ? !note.trashed : note.trashed)
+          if (route.filter === "sync-hold" || (route.filter === "trash" ? !note.trashed : note.trashed))
             return false;
           if (route.filter === "favorites" && !note.favorite) return false;
           if (
@@ -1293,10 +1374,12 @@ export function Workspace({
             ? t("workspace.favorites")
             : route.filter === "trash"
               ? t("workspace.trash")
+              : route.filter === "sync-hold"
+                ? t("workspace.syncOnHold")
               : route.filter?.startsWith("tag:")
                 ? "#" + route.filter.slice(4)
                 : t("workspace.allNotes")));
-  const mobilePage = route.note || route.compose ? "editor" : route.filter === "graph" ? "graph"
+  const mobilePage = route.note || route.compose || route.draft ? "editor" : route.filter === "graph" ? "graph"
     : route.notebook || route.filter ? "notes" : selectedShelf !== null ? "notebooks" : "shelves";
   const mobileTitle = mobilePage === "shelves" ? t("common.stack")
     : mobilePage === "editor" && !route.notebook && !route.filter ? t("workspace.note") : listTitle;
@@ -1317,7 +1400,7 @@ export function Workspace({
       parent.shelf = selectedShelf ?? selectedNotebook?.stack ?? "";
     }
     const previous = historyRoutes.current[historyIndex.current - 1];
-    if (previous && previous.shelf === parent.shelf && previous.notebook === parent.notebook &&
+    if (previous && !previous.draft && previous.shelf === parent.shelf && previous.notebook === parent.notebook &&
         previous.note === parent.note && previous.compose === parent.compose && previous.filter === parent.filter) {
       await traverseHistory(-1);
     } else {
@@ -1340,7 +1423,7 @@ export function Workspace({
       note: null,
       compose: false,
       filter,
-    });
+    }, false, filter === "sync-hold" || filter === "trash" ? "" : undefined);
   }
   function chooseMode(mode: "source" | "split" | "read") {
     setViewMode(mode);
@@ -1350,27 +1433,33 @@ export function Workspace({
 
   const canLeaveReview = !!(draft?.resume_paused || draft?.review_required &&
     ((draft.recovery_acknowledged && recoveredDetail) || (route.compose && createReceipt)));
+  const canLeaveHeldView = !!(route.filter === "sync-hold" && (draft?.review_required || draft?.sync_issue));
 
   async function traverseHistory(direction: -1 | 1) {
     if (saving || writeInFlight.current) return;
-    if (navigating.current.attachmentsBlocked && !canLeaveReview) {
+    const keepHeld = canLeaveReview || canLeaveHeldView;
+    if (navigating.current.attachmentsBlocked && (!keepHeld || queue.isBusy())) {
       setAttachmentError(t("workspace.finishOrCancelAttachmentUploadsBeforeLeaving"));
       return;
     }
     if (direction === -1 ? historyIndex.current <= 0 : historyIndex.current >= historyLast.current) return;
-    if (dirty && !canLeaveReview && (!await saveLatest.current() || saveHasMore.current)) return;
+    if (dirty && !keepHeld && (!await saveLatest.current() || saveHasMore.current)) return;
+    if (keepHeld && draft && activeDraftKey) draftStore(activeDraftKey, draft);
     window.history.go(direction);
   }
 
   async function navigate(next: Route, replace = false, search?:string): Promise<boolean> {
     if (saving || writeInFlight.current) return false;
-    if (navigating.current.attachmentsBlocked && !canLeaveReview) {
+    const keepHeld = canLeaveReview || canLeaveHeldView ||
+      next.filter === "sync-hold" && !!(draft?.review_required || draft?.sync_issue);
+    if (navigating.current.attachmentsBlocked && (!keepHeld || queue.isBusy())) {
       setAttachmentError(t("workspace.finishOrCancelAttachmentUploadsBeforeLeaving"));
       return false;
     }
-    if (dirty && !canLeaveReview) {
+    if (dirty && !keepHeld) {
       if (!await saveLatest.current() || saveHasMore.current) return false;
     }
+    if (keepHeld && draft && activeDraftKey) draftStore(activeDraftKey, draft);
     commitRoute(next, replace, search);
     setMessage("");
     return true;
@@ -1397,6 +1486,7 @@ export function Workspace({
         }
       } catch (error) {
         setSaveFailure("safe");
+        changeActiveDraft(source => ({...source, sync_issue:"safe"}));
         handleError(error,setNoteError);
         return false;
       }
@@ -1405,6 +1495,7 @@ export function Workspace({
     const restore = head && "restore" in head ? head.restore : undefined;
     if (restore && !restore.version) {
       setSaveFailure("safe");
+      changeActiveDraft(source => ({...source, sync_issue:"safe"}));
       setNoteError({ cause: new UiError("workspace.couldNotVerifyNasVersionRestoreYourDraft") });
       return false;
     }
@@ -1486,7 +1577,7 @@ export function Workspace({
       const attachments = savedAttachments(latest.attachments, sentUploads, isNew ? next : undefined);
       const key = isNew ? `note:${next.id}` : sentKey;
       const rebased: Draft = head ? {
-        ...latest, version:next.version, review_required:false, recovery_acknowledged:false, resume_paused:false,
+        ...latest, version:next.version, review_required:false, recovery_acknowledged:false, resume_paused:false, sync_issue:undefined, sync_error:undefined,
         attachments, pending_upload_ids:undefined, formattedWrites:remaining,
         text_layout:next.html_text_layout,
         title:"changes" in head && latest.title === head.inputTitle ? next.title : latest.title,
@@ -1501,7 +1592,7 @@ export function Workspace({
         text_changes: next.html_text_preview ? [] : undefined,
         text_layout:next.html_text_layout, text_blocks:next.html_text_blocks, attachments,
       } : {
-        ...latest, key, version: next.version, review_required:false, recovery_acknowledged:false, resume_paused:false,
+        ...latest, key, version: next.version, review_required:false, recovery_acknowledged:false, resume_paused:false, sync_issue:undefined, sync_error:undefined,
         attachments, pending_upload_ids: undefined,
         text_layout:next.html_text_layout, text_blocks:next.html_text_blocks,
         html: latest.markdown !== undefined || latest.text_changes !== undefined || latest.html === sent.html ? next.html : latest.html,
@@ -1536,19 +1627,22 @@ export function Workspace({
       const uploadRejected = error instanceof ApiFailure && ["UPLOAD_NOT_READY", "UPLOAD_NOT_FOUND", "INVALID_UPLOAD"].includes(error.code);
       const rejected = uploadRejected || error instanceof ApiFailure &&
         ["MARKDOWN_UNSUPPORTED", "HTML_PATCH_INVALID", "DOCUMENT_READ_ONLY", "INVALID_NOTE", "NAS_SESSION_EXPIRED"].includes(error.code);
-      setSaveFailure(conflict ? "conflict" : !mutationStarted || rejected ? "safe" : "uncertain");
-      if (mutationStarted && (conflict || rejected)) {
+      const issue = conflict ? "conflict" : !mutationStarted || rejected ? "safe" : undefined;
+      setSaveFailure(issue ?? "uncertain");
+      if (issue) {
         const latest = navigating.current.draft;
         if (latest && navigating.current.activeKey === sentKey) {
           const attachments = uploadRejected && latest.attachments ? {...latest.attachments,
             items: latest.attachments.items.map(item => sentUploads.includes(item.id)
               ? {...item, phase: "checking" as const} : item),
           } : latest.attachments;
-          const held = {...latest, attachments, review_required:false, recovery_acknowledged:false, pending_upload_ids: undefined};
+          const held: Draft = {...latest, attachments, sync_issue:issue,
+            sync_error:error instanceof ApiFailure ? error.code : undefined,
+            review_required:false, recovery_acknowledged:false, pending_upload_ids: undefined};
           draftStore(sentStorageKey, held); setDraft(held);
         }
       }
-      if (mutationStarted && !conflict && !rejected) {
+      if (mutationStarted && !issue) {
         const latest = navigating.current.draft;
         if (latest && navigating.current.activeKey === sentKey) {
           const held = {...latest, review_required:true, recovery_acknowledged:false};
@@ -1659,7 +1753,9 @@ export function Workspace({
   }
 
   function copyReviewedNote() {
-    if (!draft?.review_required || !draft.recovery_acknowledged || draft.markdown === undefined ||
+    const reviewed = draft?.review_required && draft.recovery_acknowledged;
+    const heldConflict = route.filter === "sync-hold" && draft?.sync_issue === "conflict" && compare;
+    if ((!reviewed && !heldConflict) || draft?.markdown === undefined ||
         saving || writeInFlight.current || composingNow.current) return;
     try {
       const next = separateDraft(draft, true);
@@ -1766,7 +1862,7 @@ export function Workspace({
     refreshRecoveryUploads();
     try {
       const confirmed = await request<NoteDetail>(`/api/notes/${encodeURIComponent(current.route.note)}`);
-      if (navigating.current.activeKey !== current.activeKey) return;
+      if (writeInFlight.current || navigating.current.activeKey !== current.activeKey) return;
       setRecoveredDetail(confirmed); setCompare(confirmed); setNoteError("");
     } catch (error) { handleError(error, setNoteError); }
   }
@@ -1801,6 +1897,292 @@ export function Workspace({
     }
   }
 
+  function openNasConflictVersion() {
+    if (!draft || !activeDraftKey || !compare || writeInProgress(compare) || trashWriteBusy()) return;
+    const preserveCopy = route.filter === "sync-hold";
+    if (!window.confirm(t(preserveCopy ? "workspace.useNasVersionKeepDraftConfirm"
+      : "workspace.discardLocalEditsAndOpenLatestNasVersion"))) return;
+    if (preserveCopy) {
+      const heldKey = `${activeDraftKey}:held:${requestId()}`;
+      draftStore(heldKey, draft);
+      if (!draftRead(heldKey)) {
+        setNoteError({cause:new UiError("errors.couldNotKeepOriginalDraftThisTab")});
+        return;
+      }
+    }
+    if (!removeStoredDraft(activeDraftKey)) return;
+    setDraft(null);
+    setEditing(false);
+    setCompare(null);
+    setRevision(value => value + 1);
+  }
+
+  async function recheckHeldDraft() {
+    if (saving || writeInFlight.current || !draft || !activeDraftKey) return;
+    if (route.compose) {
+      if (draft.review_required) await recoverCreate(draft, activeDraftKey);
+      else if (draft.sync_issue === "safe") retryHeldSave();
+      else if (draftIsLocalOnly(draft)) setNoteActionNotice(createStatus("absent"));
+      return;
+    }
+    if (!route.note) return;
+    if (draft.review_required) {
+      await reviewAcknowledged();
+      return;
+    }
+    const key = activeKey;
+    try {
+      const fresh = await request<NoteDetail>(`/api/notes/${encodeURIComponent(route.note)}`);
+      if (writeInFlight.current || navigating.current.activeKey !== key) return;
+      setNoteError("");
+      if (fresh.version !== draft.version || fresh.trashed || writeInProgress(fresh)) {
+        changeActiveDraft(source => {
+          const next = {...source, sync_issue:"conflict" as const, trash_observed:fresh.trashed};
+          draftStore(activeDraftKey, next);
+          return next;
+        });
+        setSaveFailure("conflict");
+        setCompare(fresh);
+      } else if (draft.sync_issue === "conflict") {
+        setCompare(fresh);
+      } else if (draft.sync_issue === "safe") {
+        setDetail(fresh);
+        if (fresh.editable || fresh.html_text_preview) retryHeldSave();
+        else setNoteError({cause:new ApiFailure("DOCUMENT_READ_ONLY",409)});
+      }
+    } catch (error) {
+      if (navigating.current.activeKey === key) handleError(error, setNoteError);
+    }
+  }
+
+  function retryHeldSave() {
+    changeActiveDraft(source => ({...source, sync_issue:undefined, sync_error:undefined}));
+    setSaveFailure(null);
+    setNoteError("");
+  }
+
+  async function checkArchivedDraft(entry: StoredDraft) {
+    if (saving || writeInFlight.current) return;
+    const source = entry.draft;
+    try {
+      let result: string;
+      if (source.key.startsWith("note:")) {
+        const fresh = await request<NoteDetail>(`/api/notes/${encodeURIComponent(source.key.slice(5))}`);
+        result = fresh.version === source.version
+          ? t("workspace.nasVersion") + " " + fresh.version : t("workspace.syncConflict");
+      } else if (source.client_request_id) {
+        const receipt = await request<CreateReceipt>(`/api/creates/${encodeURIComponent(source.client_request_id)}`);
+        result = createStatus(receipt.status);
+      } else {
+        result = t("workspace.checkRequired");
+      }
+      setArchiveCheck({key:entry.storageKey, result});
+    } catch (error) {
+      handleError(error, display => setArchiveCheck({key:entry.storageKey, result:displayError(display)}));
+    }
+  }
+
+  function changeLocalTrash(action: "keep" | "delete" | "restore", entry?: StoredDraft) {
+    const source = entry?.draft ?? navigating.current.draft;
+    const key = entry?.storageKey ?? activeDraftKey;
+    if (!source || !key || !draftIsLocalOnly(source) || trashWriteBusy()) return;
+    if (!window.confirm(t(action === "keep" ? "workspace.keepBrowserDraftConfirm"
+      : action === "restore" ? "workspace.restoreThisNote" : "workspace.cancelSyncDeleteConfirm",
+      source.title || t("common.untitled")))) return;
+    if (action !== "delete") {
+      const movedKey = action === "keep" ? `local-trash:${requestId()}` : `new:${source.notebook_id}`;
+      const destination = draftPrefix + movedKey;
+      if (draftRead(destination)) {
+        setNoteError({cause:new UiError("errors.reviewExistingNewNoteDraftThisNotebookBefore")});
+        return;
+      }
+      const moved = {...source, local_trash:action === "keep", resume_paused:true, key:movedKey};
+      draftStore(destination, moved);
+      if (!draftRead(destination)) {
+        setNoteError({cause:new UiError("errors.couldNotKeepNewDraftThisTab")});
+        return;
+      }
+      if (!removeStoredDraft(key)) {
+        draftDelete(destination);
+        return;
+      }
+      setDraft(null);
+      setEditing(false);
+      commitRoute(action === "keep" ? {shelf:null, notebook:null, note:null, compose:false, filter:"trash"}
+        : {shelf:null, notebook:source.notebook_id, note:null, compose:true, filter:"sync-hold"}, true, "");
+      return;
+    }
+    if (removeStoredDraft(key)) closeTrashSelection();
+  }
+
+  function removeStoredDraft(key: string): boolean {
+    try {
+      sessionStorage.removeItem(key);
+      if (sessionStorage.getItem(key) === null) return true;
+    } catch {
+      // Leave it unresolved if storage cannot confirm removal.
+    }
+    setNoteError(t("workspace.browserDraftRemoveFailed"));
+    return false;
+  }
+
+  function closeTrashSelection() {
+    setDraft(null);
+    setDetail(null);
+    setEditing(false);
+    setRecoveredDetail(null);
+    setNoteError("");
+    setUnavailableTrashId(undefined);
+    commitRoute({...route, note:null, draft:undefined, compose:false}, true);
+  }
+
+  function trashWriteBusy(): boolean {
+    return saving || writeInFlight.current || composingNow.current || queue.isBusy();
+  }
+
+  const remoteTrash = notes.filter(note => note.trashed);
+  const listedNoteKeys = useMemo(() => new Set(notes.map(note => `note:${note.id}`)), [notes]);
+  const offlineTrash = storedDrafts.filter(entry => !entry.archived && entry.draft.trash_observed &&
+    entry.draft.key.startsWith("note:") && !listedNoteKeys.has(entry.draft.key));
+  const selectedTrashDraft = route.note && activeDraftKey ? draftRead(activeDraftKey) : null;
+  const selectedTrashDetail = detail?.id === route.note ? detail : null;
+  const selectedTrash = route.note && (selectedTrashDetail ? selectedTrashDetail.trashed
+    : remoteTrash.some(note => note.id === route.note) || offlineTrash.some(entry => entry.draft.key === activeKey));
+  const mayRemoveOfflineDraft = !!(route.note && selectedTrash && selectedTrashDraft &&
+    unavailableTrashId === route.note && !writeInProgress(selectedTrashDetail) && !pendingTrashWrite(pending, route.note));
+
+  async function removeOfflineTrashDraft() {
+    if (!mayRemoveOfflineDraft || !route.note || !activeDraftKey || !selectedTrashDraft || trashWriteBusy()) return;
+    if (!window.confirm(t("workspace.removeBrowserDraftConfirm", selectedTrashDraft.title || t("common.untitled")))) return;
+    writeInFlight.current = true;
+    setSavingAction("note-action");
+    try {
+      const {operations} = await request<{operations:WriteOperation[]}>("/api/writes");
+      setPending(operations);
+      if (pendingTrashWrite(operations, route.note)) {
+        setNoteError(t("workspace.checkBeforeDeleting"));
+        return;
+      }
+      try {
+        const fresh = await request<NoteDetail>(`/api/notes/${encodeURIComponent(route.note)}`);
+        const expectedVersion = selectedTrashDetail?.version ?? selectedTrashDraft.trash_version ?? selectedTrashDraft.version;
+        if (!fresh.trashed || writeInProgress(fresh) || fresh.version !== expectedVersion) {
+          applyTrashStatus(fresh, activeDraftKey);
+          setUnavailableTrashId(undefined);
+          setNoteError({cause:new ApiFailure("REMOTE_CHANGED",409)});
+          return;
+        }
+      } catch (error) {
+        if (!nasStatusUnavailable(error)) throw error;
+      }
+      if (removeStoredDraft(activeDraftKey)) closeTrashSelection();
+    } catch (error) {
+      handleError(error, setNoteError);
+    } finally {
+      writeInFlight.current = false;
+      setSavingAction(null);
+    }
+  }
+
+  function applyTrashStatus(note: NoteDetail, draftKey: string) {
+    const saved = draftRead(draftKey);
+    if (saved) draftStore(draftKey, {...saved, trash_observed:note.trashed,
+      trash_version:note.trashed ? note.version : undefined});
+    setDetail(note);
+    setNotes(current => current.map(summary => summary.id === note.id
+      ? {...summary, trashed:note.trashed, version:note.version, notebook_id:note.notebook_id} : summary));
+  }
+
+  async function recheckTrashAfterHold(noteId: string) {
+    try {
+      const {operations} = await request<{operations:WriteOperation[]}>("/api/writes");
+      setPending(operations);
+      if (pendingTrashWrite(operations, noteId)) return;
+    } catch {
+      return;
+    }
+    try {
+      const fresh = await request<NoteDetail>(`/api/notes/${encodeURIComponent(noteId)}`);
+      applyTrashStatus(fresh, draftPrefix + `note:${noteId}`);
+    } catch (error) {
+      if (nasStatusUnavailable(error)) setUnavailableTrashId(noteId);
+    }
+  }
+
+  async function deleteTrash(one?: {id:string; title:string; version:string}) {
+    const bulk = !one;
+    if ((one && status.read_only) || (bulk && listLoading && !status.read_only)) return;
+    if (trashWriteBusy()) {
+      (bulk ? setMessage : setNoteError)(t("workspace.checkBeforeDeleting"));
+      return;
+    }
+    const remote = one ? [one] : status.read_only ? [] : remoteTrash;
+    const locals = bulk ? localTrash : [];
+    const total = bulk ? remoteTrash.length + offlineTrash.length + locals.length : 1;
+    if (!total || !window.confirm(one
+      ? t("workspace.permanentlyDeleteConfirm", one.title || t("common.untitled"))
+      : t("workspace.emptyTrashConfirm", total))) return;
+
+    listMutationVersion.current += 1;
+    writeInFlight.current = true;
+    setSavingAction("note-action");
+    setMessage("");
+    setNoteError("");
+    if (one) setUnavailableTrashId(undefined);
+    const deleted = new Set<string>();
+    let removedLocal = 0;
+    let selectedRemoved = false;
+    let refreshLists = false;
+    try {
+      for (const item of remote) {
+        try {
+          const result = await request<{deleted:boolean}>(`/api/notes/${encodeURIComponent(item.id)}/trash?version=${encodeURIComponent(item.version)}`, {
+            method:"DELETE", headers:{"X-CSRF-Token":session.csrf_token},
+          });
+          if (result.deleted !== true) throw new UiError("workspace.trashDeleteNotConfirmed");
+          deleted.add(item.id);
+          for (const entry of readStoredDrafts(draftPrefix)) {
+            if (entry.draft.key === `note:${item.id}`) removeStoredDraft(entry.storageKey);
+          }
+          if (item.id === route.note) selectedRemoved = true;
+        } catch (error) {
+          if (one) {
+            if (nasStatusUnavailable(error)) setUnavailableTrashId(item.id);
+            handleError(error, setNoteError);
+            if (error instanceof ApiFailure && ["WRITE_REVIEW_REQUIRED", "WRITE_UNCERTAIN"].includes(error.code))
+              await recheckTrashAfterHold(item.id);
+            if (error instanceof ApiFailure && error.code === "REMOTE_CHANGED") {
+              setRevision(value => value + 1);
+              await loadLists();
+            }
+          } else if (nasStatusUnavailable(error)) {
+            if (!(error instanceof ApiFailure && ["NOTE_NOT_FOUND", "TRASH_STATUS_UNAVAILABLE"].includes(error.code)))
+              markNasUnavailable();
+          } else if (error instanceof ApiFailure && error.code === "REMOTE_CHANGED") {
+            refreshLists = true;
+          }
+        }
+      }
+      for (const entry of locals) {
+        if (removeStoredDraft(entry.storageKey)) {
+          removedLocal++;
+          if (selectedStored?.storageKey === entry.storageKey) selectedRemoved = true;
+        }
+      }
+      if (selectedRemoved) closeTrashSelection();
+      setNotes(current => current.filter(note => !deleted.has(note.id)));
+      if (bulk || deleted.size) setMessage(t("workspace.trashDeleteResult",
+        deleted.size + removedLocal, total - deleted.size - removedLocal));
+      await Promise.all([
+        deleted.size || refreshLists ? loadLists() : undefined,
+        remote.length ? loadPending() : undefined,
+      ]);
+    } finally {
+      writeInFlight.current = false;
+      setSavingAction(null);
+    }
+  }
+
   async function logout() {
     if (saving || writeInFlight.current) return;
     if (!canLeaveReview && (navigating.current.attachmentsBlocked || uploads?.items.some(item =>
@@ -1817,7 +2199,9 @@ export function Workspace({
             const key = sessionStorage.key(i);
             if (!key?.startsWith(draftPrefix)) continue;
             const stored = draftRead(key);
-            if (!stored?.review_required && !stored?.resume_paused) sessionStorage.removeItem(key);
+            if (!stored?.review_required && !stored?.resume_paused && !stored?.sync_issue &&
+                !stored?.local_trash && !key.startsWith(draftPrefix + (stored?.key ?? "") + ":held:"))
+              sessionStorage.removeItem(key);
           }
         } catch {
           /* Session may be disabled. */
@@ -2082,6 +2466,23 @@ export function Workspace({
     catch { reviewDraftBody = t("workspace.verifySourcePosition") + JSON.stringify(draft.text_changes, null, 2); }
   }
   const selectedSummary = notes.find((n) => n.id === route.note);
+  const draftRows = route.filter === "sync-hold" ? heldDrafts
+    : route.filter === "trash" ? [...localTrash, ...offlineTrash] : [];
+  const visibleDraftRows = draftRows.filter(entry =>
+    entry.draft.title.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
+  const activeHeld = draft && (draft.review_required || draft.resume_paused || draft.sync_issue);
+  const canKeepBrowserDraft = route.compose && draft && !!activeHeld && draftIsLocalOnly(draft);
+  function openDraftRow(entry: StoredDraft) {
+    const {draft: source, storageKey} = entry;
+    if (entry.archived || source.local_trash) {
+      void navigate({shelf:null, notebook:null, note:null, compose:false, filter:route.filter,
+        draft:storageKey.slice(draftPrefix.length)});
+    } else if (source.key.startsWith("note:")) {
+      void navigate({shelf:null, notebook:null, note:source.key.slice(5), compose:false, filter:route.filter});
+    } else {
+      void navigate({shelf:null, notebook:source.notebook_id, note:null, compose:true, filter:route.filter});
+    }
+  }
   const previewHtml =
     editing && draft?.text_changes && detail?.html_text_preview
       ? changedHtmlPreview(
@@ -2458,6 +2859,14 @@ export function Workspace({
               </>
             )}
             <button
+              className={`native-nav mobile-shelves-only ${route.filter === "sync-hold" ? "selected" : ""}`}
+              onClick={() => selectFilter("sync-hold")}
+            >
+              <ShieldAlert size={16} />
+              <span>{t("workspace.syncOnHold")}</span>
+              {!!heldDrafts.length && <small>{heldDrafts.length}</small>}
+            </button>
+            <button
               className={`native-nav trash-nav mobile-shelves-only ${route.filter === "trash" ? "selected" : ""}`}
               onClick={() => selectFilter("trash")}
             >
@@ -2534,12 +2943,18 @@ export function Workspace({
               <button onClick={() => void loadLists()}>{t("workspace.retry")}</button>
             </div>
           )}
+          {route.filter === "trash" && (localTrash.length > 0 || !status.read_only && remoteTrash.length > 0) &&
+            <div className="list-controls">
+              <button className="native-button" disabled={saving || listLoading && !status.read_only} onClick={() => void deleteTrash()}>
+                {t("workspace.emptyTrash")}
+              </button>
+            </div>}
           <div className="list-scroll">
-            {listLoading ? (
+            {listLoading && route.filter !== "sync-hold" && !visibleDraftRows.length ? (
               <p className="empty-list">{t("common.loadingNotes")}</p>
-            ) : !visibleNotes.length ? (
+            ) : !visibleNotes.length && !visibleDraftRows.length ? (
               <p className="empty-list">
-                {query ? t("common.noResults") : t("workspace.noNotes")}
+                {query ? t("common.noResults") : route.filter === "sync-hold" ? t("workspace.noNotesOnHold") : t("workspace.noNotes")}
               </p>
             ) : (
               visibleNotes.map((note) => (
@@ -2576,10 +2991,18 @@ export function Workspace({
                 </button>
               ))
             )}
+            {visibleDraftRows.map(entry => (
+              <button key={entry.storageKey} className={`native-note-row ${selectedStored?.storageKey === entry.storageKey ||
+                entry.draft.key === activeKey && !entry.archived ? "selected" : ""}`} onClick={() => openDraftRow(entry)}>
+                <div className="note-row-title"><b>{entry.draft.title || t("common.untitled")}</b></div>
+                <small>{entry.draft.local_trash ? t("workspace.localBrowserDraft")
+                  : route.filter === "trash" ? t("workspace.trashStatusUnavailable") : draftIssue(entry)}</small>
+              </button>
+            ))}
           </div>
           </>}
           <footer className="native-status">
-            {route.filter !== "graph" && <span>{t("workspace.notes", visibleNotes.length)}</span>}
+            {route.filter !== "graph" && <span>{t("workspace.notes", visibleNotes.length + visibleDraftRows.length)}</span>}
             <GraphIndexStatus />
           </footer>
         </section>
@@ -2597,6 +3020,33 @@ export function Workspace({
                 })
               }
             />
+          ) : selectedStored ? (
+            <>
+              <div className="editor-heading">
+                <h2>{selectedStored.draft.title || t("common.untitled")}</h2>
+                <p>{selectedStored.draft.local_trash ? t("workspace.localBrowserDraft") : draftIssue(selectedStored)}</p>
+              </div>
+              <div className="workspace-alert">
+                {selectedStored.draft.local_trash ? (
+                  <div>
+                    <button className="native-button" disabled={saving}
+                      onClick={() => changeLocalTrash("delete", selectedStored)}>{t("workspace.cancelSyncDeleteBrowser")}</button>
+                    <button className="native-button" disabled={saving}
+                      onClick={() => changeLocalTrash("restore", selectedStored)}>{t("workspace.restoreBrowserDraft")}</button>
+                  </div>
+                ) : (
+                  <div>
+                    <button className="native-button" disabled={saving}
+                      onClick={() => void checkArchivedDraft(selectedStored)}>{t("workspace.recheckHeldNote")}</button>
+                    {archiveCheck?.key === selectedStored.storageKey && <p role="status">{archiveCheck.result}</p>}
+                  </div>
+                )}
+              </div>
+              {noteError && <p className="workspace-alert error" role="alert">{displayError(noteError)}</p>}
+              <div className="workspace-alert">
+                <pre style={{whiteSpace:"pre-wrap"}}>{selectedStored.draft.markdown ?? selectedStored.draft.html}</pre>
+              </div>
+            </>
           ) : !activeKey ? (
             <div className="native-empty">
               <AppIcon size={40} />
@@ -2626,7 +3076,7 @@ export function Workspace({
                       }
                     />
                   ) : (
-                    <h1>{detail?.title || t("common.untitled")}</h1>
+                    <h1>{detail?.title || draft?.title || t("common.untitled")}</h1>
                   )}
                   <div className="editor-tools">
                     {editing && draft?.markdown !== undefined && (
@@ -2759,7 +3209,31 @@ export function Workspace({
               {noteError && (
                 <div className="workspace-alert error" role="alert">
                   {displayError(noteError)}
-                  {saveFailure === "safe" && <button className="native-button" onClick={() => { setSaveFailure(null); setNoteError(""); }}>{t("workspace.retryAutosave")}</button>}
+                  {saveFailure === "safe" && <button className="native-button" onClick={() => void retryHeldSave()}>{t("workspace.retryAutosave")}</button>}
+                </div>
+              )}
+              {selectedTrash && route.note && (
+                <div className="workspace-alert">
+                  {!status.read_only && <button className="native-button" disabled={saving || writeInProgress(selectedTrashDetail)}
+                    onClick={() => void deleteTrash({id:route.note!,
+                      title:selectedTrashDetail?.title ?? selectedSummary?.title ?? selectedTrashDraft?.title ?? "",
+                      version:selectedTrashDetail?.version ?? selectedSummary?.version ?? selectedTrashDraft?.trash_version ?? selectedTrashDraft?.version ?? ""})}>
+                    {t("workspace.permanentlyDelete")}
+                  </button>}
+                  {mayRemoveOfflineDraft && <button className="native-button" disabled={saving}
+                    onClick={removeOfflineTrashDraft}>{t("workspace.removeBrowserDraft")}</button>}
+                </div>
+              )}
+              {route.filter === "sync-hold" && activeHeld && draft && (
+                <div className="workspace-alert warning">
+                  <div>
+                    <p>{draftIssue({draft, storageKey:activeDraftKey ?? "", archived:false})}</p>
+                    <button className="native-button" disabled={saving} onClick={() => void recheckHeldDraft()}>{t("workspace.recheckHeldNote")}</button>
+                    {canKeepBrowserDraft && <>
+                      <button className="native-button" disabled={saving} onClick={() => changeLocalTrash("keep")}>{t("workspace.keepBrowserDraft")}</button>
+                      <button className="native-button" disabled={saving} onClick={() => changeLocalTrash("delete")}>{t("workspace.cancelSyncDeleteBrowser")}</button>
+                    </>}
+                  </div>
                 </div>
               )}
               {noteActionNotice && <div className="workspace-alert" role="status">{noteActionNotice}</div>}
@@ -2842,27 +3316,17 @@ export function Workspace({
                     <b>{t("workspace.versionConflictYourDraftWasKept")}</b>
                     <p>{t("workspace.nasVersion")}{" "}{compare.version}</p>
                     <div className="conflict-columns">
-                      <pre>{compare.markdown ?? compare.html}</pre>
-                      <pre>{draft.markdown ?? draft.html}</pre>
+                      <pre>{compare.title}{"\n"}{compare.trashed ? t("workspace.trash") + "\n" : ""}
+                        {(compare.tags ?? []).join(", ")}{"\n"}{compare.markdown ?? compare.html}</pre>
+                      <pre>{draft.title}{"\n"}{reviewDraftBody}</pre>
                     </div>
-                    <button
-                      className="native-button"
-                      onClick={() => {
-                        if (
-                          window.confirm(
-                            t("workspace.discardLocalEditsAndOpenLatestNasVersion"),
-                          )
-                        ) {
-                          if (activeDraftKey) draftDelete(activeDraftKey);
-                          setDraft(null);
-                          setEditing(false);
-                          setCompare(null);
-                          setRevision((n) => n + 1);
-                        }
-                      }}
-                    >
-                      {t("workspace.discardEditsAction")}
+                    <button className="native-button" disabled={saving || writeInProgress(compare)} onClick={openNasConflictVersion}>
+                      {t(route.filter === "sync-hold" ? "workspace.useNasVersionKeepDraft" : "workspace.discardEditsAction")}
                     </button>
+                    {route.filter === "sync-hold" && (draft.markdown === undefined
+                      ? <button className="native-button" disabled={saving} onClick={exportNote}>{t("workspace.export")}</button>
+                      : <button className="native-button" disabled={saving}
+                          onClick={copyReviewedNote}>{t("workspace.createSeparateNoteWithSavedBody")}</button>)}
                   </div>
                 </div>
               )}

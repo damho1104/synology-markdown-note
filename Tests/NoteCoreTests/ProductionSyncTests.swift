@@ -558,6 +558,7 @@ final class ProductionNAS: @unchecked Sendable {
     private var creates = 0, sets = 0, fileCounter = 0
     private var normalizeCode = false, damageCode = false, loseDelete = false, keepDelete = false, deletes = 0
     private var rejectTrash = false, trashRequests = 0
+    private var inaccessibleDeletes: Set<String> = []
     private var failReadAfterTrash = false, failRead = false
     private var loseRestore = false, restoreRequests = 0
     func loseNextRestoreResponseAndReadback() { lock.lock(); loseRestore = true; lock.unlock() }
@@ -572,6 +573,7 @@ final class ProductionNAS: @unchecked Sendable {
     func normalizeCodeBlocksOnWrite(damageContent: Bool = false) { lock.lock(); normalizeCode = true; damageCode = damageContent; lock.unlock() }
     func loseNextDeleteResponse() { lock.lock(); loseDelete = true; lock.unlock() }
     func keepNoteOnNextDelete() { lock.lock(); keepDelete = true; lock.unlock() }
+    func rejectPermanentDelete(for id: String) { lock.lock(); defer { lock.unlock() }; inaccessibleDeletes.insert(id) }
     func deleteCount() -> Int { lock.lock(); defer { lock.unlock() }; return deletes }
     private var downloadFailures: Set<String> = []
     func failDownloads(for noteID: String) { lock.lock(); downloadFailures.insert(noteID); lock.unlock() }
@@ -662,6 +664,7 @@ final class ProductionNAS: @unchecked Sendable {
         }
         if method == "delete", let id = string("object_id"), value("recycle") as? Bool == false {
             guard notes[id]?.recycle == true else { return error(121) }
+            if inaccessibleDeletes.contains(id) { return error(1033) }
             if keepDelete { keepDelete = false; deletes += 1; return response([:]) }
             deletes += 1; notes.removeValue(forKey: id); favorites.remove(id)
             let lost = loseDelete; loseDelete = false

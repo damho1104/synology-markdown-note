@@ -15,7 +15,7 @@ import Testing
         await store.pushPendingUploads()
         let session = try #require(await store.session(for: saved.id))
         let before = session.note
-        try await store.permanentlyDelete(session)
+        try await store.permanentlyDelete(noteID: session.id)
         #expect(try await f.client.notes().isEmpty)
         #expect(try await store.repository.note(id: saved.id) == nil)
         #expect(try await store.repository.revisions(noteID: saved.id).isEmpty)
@@ -35,7 +35,7 @@ import Testing
         await store.pushPendingUploads()
         let session = try #require(await store.session(for: saved.id))
         f.server.loseNextDeleteResponse()
-        try await store.permanentlyDelete(session)
+        try await store.permanentlyDelete(noteID: session.id)
         #expect(try await store.repository.note(id: saved.id) == nil)
         #expect(f.server.deleteCount() == 1)
     }
@@ -57,7 +57,7 @@ import Testing
         await store.pushPendingUploads()
         let session = try #require(await store.session(for: saved.id))
         f.server.keepNoteOnNextDelete()
-        await #expect(throws: NoteStationError.invalidResponse) { try await store.permanentlyDelete(session) }
+        await #expect(throws: NoteStationError.invalidResponse) { try await store.permanentlyDelete(noteID: session.id) }
         #expect(try await store.repository.note(id: saved.id) != nil)
         #expect(try await !store.repository.revisions(noteID: saved.id).isEmpty)
         #expect(store.sessions[saved.id] === session)
@@ -75,6 +75,126 @@ import Testing
         b.attachments = []; _ = try await repo.save(b, enqueue: false)
         #expect(try await repo.purgeConfirmedTrash(noteID: a.id, remoteID: "trash").isEmpty)
         #expect(try await !repo.revisions(noteID: b.id).isEmpty)
+    }
+
+    @Test func deletesHeldLocalDraftAndCancelsItsUpload() async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let store = try makeStore(f)
+        let saved = try await store.repository.save(NoteRecord(notebookID: "book", markdown: "local draft"))
+        try await store.repository.fail(noteID: saved.id, message: "Local validation failed")
+        try await store.reload()
+        let session = try #require(await store.session(for: saved.id))
+        #expect(store.canDeleteHeldLocalDraft(session))
+        try await store.deleteHeldLocalDraft(noteID: saved.id)
+        #expect(try await store.repository.note(id: saved.id) == nil)
+        #expect(try await store.repository.pendingOperations().isEmpty)
+        await store.pushPendingUploads()
+        #expect(try await f.client.notes().isEmpty)
+        await #expect(throws: RepositoryError.self) { _ = try await store.repository.save(saved) }
+    }
+
+    @Test func deletesHeldNoteOnceNASConfirmsItIsInTrash() async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let store = try makeStore(f)
+        var draft = NoteRecord(notebookID: "book", markdown: "trash"); draft.isTrashed = true
+        let saved = try await store.repository.save(draft)
+        await store.pushPendingUploads()
+        let uploaded = try #require(try await store.repository.note(id: saved.id))
+        _ = try await store.repository.save(uploaded)
+        try await store.repository.fail(noteID: saved.id, message: "NAS check failed")
+        let session = try #require(await store.session(for: saved.id))
+        #expect(store.canPermanentlyDelete(session.note))
+        try await store.permanentlyDelete(noteID: session.id)
+        #expect(try await store.repository.pendingOperations().isEmpty)
+        #expect(try await store.repository.note(id: saved.id) == nil)
+        #expect(try await f.client.notes().isEmpty)
+    }
+
+    @Test func emptyTrashContinuesAndRequiresIndividualConsentForUnknownNASState() async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let store = try makeStore(f)
+        var missing = NoteRecord(notebookID: "book", markdown: "missing")
+        missing.remoteID = "inaccessible"; missing.serverVersion = "v0"; missing.isTrashed = true
+        let unresolved = try await store.repository.save(missing)
+        var draft = NoteRecord(notebookID: "book", markdown: "local trash"); draft.isTrashed = true
+        let local = try await store.repository.save(draft)
+        let active = try await store.repository.save(NoteRecord(notebookID: "book"))
+        let result = try await store.emptyTrash(noteIDs: [unresolved.id, local.id, active.id])
+        #expect(result.deleted == 1)
+        #expect(result.remaining == 1)
+        #expect(try await store.repository.note(id: unresolved.id) != nil)
+        #expect(try await store.repository.note(id: active.id) != nil)
+        #expect(try await store.repository.note(id: local.id) == nil)
+        await #expect(throws: TrashDeletionError.nasUnverified) {
+            let session = try #require(await store.session(for: unresolved.id))
+            try await store.permanentlyDelete(noteID: session.id)
+        }
+        let session = try #require(await store.session(for: unresolved.id))
+        try await store.permanentlyDelete(noteID: session.id) { true }
+        #expect(try await store.repository.note(id: unresolved.id) == nil)
+        #expect(try await !store.repository.isPermanentlyDeleted(remoteID: "inaccessible"))
+        #expect(f.server.deleteCount() == 0)
+    }
+
+    @Test func inFlightCreateDoesNotQualifyAsLocalOnly() async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let store = try makeStore(f)
+        var draft = NoteRecord(notebookID: "book", markdown: "uncertain create"); draft.isTrashed = true
+        let saved = try await store.repository.save(draft)
+        let operation = try #require(try await store.repository.pendingOperations().first)
+        try await store.repository.beginSync(SyncAttempt(operation: operation, note: saved, html: "", source: Data()))
+        try await store.repository.fail(noteID: saved.id, message: "Missing create receipt", uncertain: true)
+        try await store.reload()
+        let session = try #require(await store.session(for: saved.id))
+        #expect(!store.canDeleteHeldLocalDraft(session))
+        await #expect(throws: TrashDeletionError.nasUnverified) {
+            try await store.deleteHeldLocalDraft(noteID: saved.id)
+        }
+        #expect(try await store.repository.note(id: saved.id) != nil)
+    }
+
+    @Test func api1033RequiresConsentAndDeletingLocallyLeavesNASCopyIntact() async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let store = try makeStore(f)
+        defer { store.uploadTask?.cancel(); store.uploadLoop?.cancel() }
+        var draft = NoteRecord(notebookID: "book", markdown: "keep remote"); draft.isTrashed = true
+        let saved = try await store.repository.save(draft)
+        await store.pushPendingUploads()
+        let session = try #require(await store.session(for: saved.id))
+        let remoteID = try #require(session.note.remoteID)
+        let before = session.note
+        f.server.rejectPermanentDelete(for: remoteID)
+        await #expect(throws: TrashDeletionError.nasUnverified) { try await store.permanentlyDelete(noteID: session.id) }
+        #expect(try await store.repository.note(id: saved.id) != nil)
+        try await store.permanentlyDelete(noteID: session.id) { false }
+        #expect(try await store.repository.note(id: saved.id) != nil)
+        try await store.permanentlyDelete(noteID: session.id) {
+            #expect(store.deletingNoteIDs.contains(saved.id))
+            return true
+        }
+        #expect(try await store.repository.note(id: saved.id) == nil)
+        await #expect(throws: RepositoryError.self) {
+            _ = try await store.repository.mergeRemote(before, ifUnchangedFrom: before)
+        }
+        #expect(try await f.client.notes().contains { $0.id == remoteID && $0.isTrashed })
+        #expect(f.server.deleteCount() == 0)
+    }
+
+    @Test func localTrashCannotPurgeNoteThatIsStillActiveOnNAS() async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let store = try makeStore(f)
+        defer { store.uploadTask?.cancel(); store.uploadLoop?.cancel() }
+        let saved = try await store.repository.save(NoteRecord(notebookID: "book", markdown: "active on NAS"))
+        await store.pushPendingUploads()
+        var local = try #require(try await store.repository.note(id: saved.id))
+        local.isTrashed = true
+        _ = try await store.repository.save(local)
+        let result = try await store.emptyTrash(noteIDs: [saved.id])
+        #expect(result.deleted == 0)
+        #expect(result.remaining == 1)
+        #expect(try await store.repository.note(id: saved.id)?.isTrashed == true)
+        #expect(try await f.client.notes().contains { $0.id == local.remoteID && !$0.isTrashed })
+        #expect(f.server.deleteCount() == 0)
     }
 
     private func makeStore(_ f: ProductionFixture) throws -> LibraryStore {

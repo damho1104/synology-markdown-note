@@ -14,6 +14,9 @@ export type Session = {
 const messages: Record<string, Message> = {
   DUPLICATE_NOTEBOOK_NAME: "errors.notebookWithThatNameAlreadyExists",
   DUPLICATE_STACK_NAME: "errors.stackWithThatNameAlreadyExists",
+  NOTE_NOT_FOUND: "workspace.trashNoteNotFound",
+  TRASH_STATUS_UNAVAILABLE: "workspace.trashStatusUnavailable",
+  INVALID_NOTE_VERSION: "errors.noteVersionRequiredReopenLatestNote",
   NOTEBOOK_NOT_FOUND: "errors.notebookNotFoundRefreshList",
   STACK_NOT_FOUND: "errors.stackNotFoundRefreshList",
 

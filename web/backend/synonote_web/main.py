@@ -28,7 +28,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
 from .attachment_uploads import MAX_UPLOAD_SIZE, UploadError, Uploads
-from .nas import NasClient, NasError, NasLogin, NasPreflightError, validate_url
+from .nas import NOTE, NasClient, NasError, NasLogin, NasPreflightError, validate_url
 from .observability import request_id
 from .settings import Settings
 from .store import Store, StoreError, token_hash
@@ -79,6 +79,7 @@ class MathImageInput(BaseModel):
 
 UUID_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 UPLOAD_ROUTE = re.compile(r"/api/drafts/[^/]+/uploads/[^/]+/?")
+TRASH_DELETE_ROUTE = re.compile(r"/api/notes/[^/]+/trash/?")
 
 
 class UploadInput(BaseModel):
@@ -288,6 +289,8 @@ def create_app(settings: Settings | None = None, nas_client: NasClient | None = 
             and parsed.path == "" and parsed.netloc.lower() == request.headers.get("host", "").lower())
         if not valid:
             raise HTTPException(403, detail="ORIGIN_REQUIRED")
+        if request.method == "DELETE" and TRASH_DELETE_ROUTE.fullmatch(request.url.path):
+            return
         raw_upload = request.method == "PUT" and UPLOAD_ROUTE.fullmatch(request.url.path)
         media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
         if raw_upload and media_type != "application/octet-stream":
@@ -616,7 +619,14 @@ def create_app(settings: Settings | None = None, nas_client: NasClient | None = 
     def note(note_id: str, request: Request, response: Response):
         checked_id(note_id)
         owner = nas_access(request, response)[2]
-        detail = read_nas(request, response, lambda base, active: nas.fetch(base, active, note_id))
+        try:
+            detail = read_nas(request, response, lambda base, active: nas.fetch(base, active, note_id))
+        except NasError as exc:
+            if (exc.code == "NAS_API_ERROR" and exc.diagnostic.get("reason") == "API_REJECTED"
+                    and exc.diagnostic.get("api") == NOTE and exc.diagnostic.get("method") == "get"
+                    and exc.diagnostic.get("nas_code") == 1033):
+                raise HTTPException(404, detail="NOTE_NOT_FOUND") from exc
+            raise
         remember_note(detail, owner)
         return detail
 

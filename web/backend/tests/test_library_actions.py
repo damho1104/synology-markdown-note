@@ -35,6 +35,10 @@ class MockStation:
         self.receipt_override = None
         self.fail, self.corrupt = None, None
         self.read_fail, self.info_fail, self.omit_tag = False, False, False
+        self.extra_notes = []
+        self.permanently_deleted = set()
+        self.allow_permanent_delete = False
+        self.reject_trashed_set = False
 
     def handler(self, request):
         assert request.url.host == "nas.example"
@@ -57,21 +61,33 @@ class MockStation:
         if method in {"get", "list"}:
             if self.read_fail and self.mutations:
                 raise httpx.ReadError("lost readback")
+            notes = [row for row in [self.note, *self.extra_notes]
+                     if row["object_id"] not in self.permanently_deleted]
             if api == NOTE and method == "get":
-                data = deepcopy(self.note)
+                note = next((row for row in notes if row["object_id"] == params["object_id"]), None)
+                if note is None:
+                    return httpx.Response(200, json={"success": False, "error": {"code": 1033}})
+                data = deepcopy(note)
                 if self.omit_tag:
                     data.pop("tag", None)
             elif api == INFO:
                 data = {"uid": 123}
             else:
-                key, rows = {NOTE: ("notes", [self.note]), BOOK: ("notebooks", self.books),
+                key, rows = {NOTE: ("notes", notes), BOOK: ("notebooks", self.books),
                              SHORTCUT: ("shortcuts", self.shortcuts)}[api]
                 data = {"total": len(rows), "offset": 0, key: deepcopy(rows)}
             return self.ok(data)
         self.mutations.append((api, method, params, form))
+        if self.fail == "unavailable":
+            assert api == NOTE and method == "delete" and params.get("recycle") is False
+            return httpx.Response(200, json={"success": False, "error": {"code": 1033}})
         if self.fail in {"reject", "expired"}:
             return httpx.Response(200, json={"success": False, "error": {"code": 1064 if self.fail == "reject" else 119}})
-        if api == NOTE:
+        if api == NOTE and method == "delete" and params.get("recycle") is False:
+            assert self.allow_permanent_delete
+            self.permanently_deleted.add(params["object_id"])
+            data = None
+        elif api == NOTE:
             if method=='delete':
                 assert params.get('recycle') is True  # Never authorize permanent deletion.
                 self.note['recycle']=True
@@ -80,6 +96,11 @@ class MockStation:
                 self.note['recycle']=False
             else:
                 assert method=='set'
+                if self.reject_trashed_set:
+                    if self.note["recycle"]:
+                        return httpx.Response(200, json={"success": False, "error": {"code": 1049}})
+                    assert params["ver"] == self.note["ver"] and params["check_conflict"] is True
+                    self.note.update({k: params[k] for k in ("title", "content") if k in params})
                 # Official set does not implement trash/restore. Model the live
                 # no-op so a mistaken set/recycle implementation cannot pass.
                 self.note.update({k: deepcopy(v) for k, v in params.items() if k in {"tag", "parent_id"}})
@@ -160,6 +181,251 @@ def harness(tmp_path, monkeypatch):
         return client.post("/api/library/action", json=body,
                            headers={"Origin": "http://testserver", "X-CSRF-Token": csrf, **headers})
     return station, store, post, client
+
+
+@pytest.fixture
+def delete_trashed_note(harness):
+    station, _, _, client = harness
+    station.allow_permanent_delete = True
+    csrf = client.get("/api/auth/me").json()["csrf_token"]
+
+    def delete(note_id="note1", version="v1", **headers):
+        return client.delete(f"/api/notes/{note_id}/trash",
+                             params={"version": version} if version is not None else {},
+                             headers={"Origin": "http://testserver", "X-CSRF-Token": csrf, **headers})
+
+    return delete
+
+
+@pytest.mark.parametrize("failure", [None, "lost", "malformed"])
+def test_permanent_trash_delete_requires_readback(harness, delete_trashed_note, failure):
+    station, store, _, _ = harness
+    station.note["recycle"] = True
+    station.fail = failure
+    response = delete_trashed_note()
+    assert response.status_code == 200 and response.json() == {"deleted": True}, response.text
+    [(api, method, params, form)] = station.mutations
+    assert (api, method, params) == (NOTE, "delete", {"object_id": "note1", "recycle": False})
+    assert form["version"] == "3"
+    assert station.permanently_deleted == {"note1"} and not store.pending_writes(OWNER)
+    again = delete_trashed_note()
+    assert again.status_code == 404 and again.json() == {"detail": "NOTE_NOT_FOUND"}
+    assert len(station.mutations) == 1
+
+
+@pytest.mark.parametrize(("recycle", "status", "payload"), [
+    (False, 409, {"error": "REMOTE_CHANGED"}),
+    ("true", 503, {"detail": "TRASH_STATUS_UNAVAILABLE"}),
+])
+def test_permanent_trash_delete_preflight_does_not_send(harness, delete_trashed_note, recycle, status, payload):
+    station, store, _, _ = harness
+    station.note["recycle"] = recycle
+    response = delete_trashed_note()
+    assert response.status_code == status and response.json() == payload, response.text
+    assert not station.mutations and not store.pending_writes(OWNER)
+
+
+def test_permanent_trash_delete_read_failure_is_preflight_only(harness, delete_trashed_note, monkeypatch):
+    station, store, _, _ = harness
+    original = station.handler
+
+    def offline(request):
+        if "method=list" in request.content.decode():
+            raise httpx.ReadError("status unavailable")
+        return original(request)
+
+    monkeypatch.setattr(station, "handler", offline)
+    response = delete_trashed_note()
+    assert response.status_code == 503 and response.json() == {"detail": "TRASH_STATUS_UNAVAILABLE"}
+    assert not station.mutations and not store.pending_writes(OWNER)
+
+
+def test_permanent_trash_delete_refuses_stale_trash_membership(harness, delete_trashed_note, monkeypatch):
+    station, store, _, _ = harness
+    station.note["recycle"] = True
+    original = station.handler
+
+    def restore_before_get(request):
+        if "method=get" in request.content.decode():
+            station.note.update(recycle=False, ver="v2")
+        return original(request)
+
+    monkeypatch.setattr(station, "handler", restore_before_get)
+    response = delete_trashed_note()
+    assert response.status_code == 409 and response.json() == {"error": "REMOTE_CHANGED"}
+    assert not station.mutations and not store.pending_writes(OWNER)
+
+
+def test_permanent_trash_delete_refuses_stale_client_version(harness, delete_trashed_note):
+    station, store, _, _ = harness
+    station.note.update(recycle=True, ver="version-2")
+    stale = delete_trashed_note(version="version-1")
+    assert stale.status_code == 409 and stale.json() == {"error": "REMOTE_CHANGED"}
+    assert not station.mutations and not store.pending_writes(OWNER)
+    current = delete_trashed_note(version="version-2")
+    assert current.status_code == 200 and current.json() == {"deleted": True}
+
+
+def test_permanent_trash_delete_requires_snapshot_version(harness, delete_trashed_note):
+    station, store, _, _ = harness
+    station.note["recycle"] = True
+    assert delete_trashed_note(version=None).status_code == 422
+    assert not station.mutations and not store.pending_writes(OWNER)
+
+
+@pytest.mark.parametrize("existing_uncertain", [False, True])
+def test_permanent_trash_delete_preserves_preexisting_review(harness, delete_trashed_note, existing_uncertain):
+    station, store, _, _ = harness
+    station.note["recycle"] = True
+    assert store.start_write("existing", OWNER, "note1", "note1", "draft", {"html": "<p>recover</p>"})
+    if existing_uncertain:
+        store.finish_write("existing", uncertain=True)
+    previous = store.pending_writes(OWNER)
+    response = delete_trashed_note()
+    assert response.status_code == 409 and response.json() == {"detail": "WRITE_REVIEW_REQUIRED"}
+    assert not station.mutations and store.pending_writes(OWNER) == previous
+
+
+def test_permanent_trash_delete_classifies_explicit_1033_rejection(harness, delete_trashed_note):
+    station, store, _, _ = harness
+    station.note["recycle"] = True
+    station.fail = "unavailable"
+    response = delete_trashed_note()
+    assert response.status_code == 503 and response.json() == {"detail": "TRASH_STATUS_UNAVAILABLE"}
+    assert not station.permanently_deleted and len(station.mutations) == 1
+    assert not store.pending_writes(OWNER)
+
+
+def test_permanent_trash_delete_does_not_offer_fallback_for_unsettled_1033(
+        harness, delete_trashed_note, monkeypatch):
+    station, store, _, _ = harness
+    station.note["recycle"] = True
+    station.fail = "unavailable"
+
+    def fail_to_settle(*args, **kwargs):
+        raise OSError("database unavailable")
+
+    monkeypatch.setattr(store, "finish_write", fail_to_settle)
+    response = delete_trashed_note()
+    assert response.status_code == 409 and response.json() == {"error": "WRITE_UNCERTAIN"}
+    assert store.pending_writes(OWNER)[0]["status"] == "pending"
+    assert delete_trashed_note().json() == {"detail": "WRITE_REVIEW_REQUIRED"}
+    assert len(station.mutations) == 1
+
+
+def test_note_get_classifies_only_note_get_1033_as_not_found(harness, monkeypatch):
+    station, _, _, client = harness
+    missing = client.get("/api/notes/missing")
+    assert missing.status_code == 404 and missing.json() == {"detail": "NOTE_NOT_FOUND"}
+    original = station.handler
+
+    def unavailable_download(request):
+        if "method=download" in request.content.decode():
+            return httpx.Response(200, json={"success": False, "error": {"code": 1033}})
+        return original(request)
+
+    monkeypatch.setattr(station, "handler", unavailable_download)
+    failed = client.get("/api/notes/note1")
+    assert failed.status_code == 503 and failed.json()["error"] == "NAS_API_ERROR"
+
+
+def test_permanent_trash_delete_mixed_results_are_isolated(harness, delete_trashed_note):
+    station, store, _, _ = harness
+    station.note["recycle"] = True
+    station.extra_notes = [
+        dict(station.note, object_id="active", recycle=False),
+        dict(station.note, object_id="later"),
+    ]
+    station.read_fail = True
+    uncertain = delete_trashed_note()
+    assert uncertain.status_code == 409 and uncertain.json() == {"error": "WRITE_UNCERTAIN"}
+    station.read_fail = False
+    blocked = delete_trashed_note()
+    assert blocked.status_code == 409 and blocked.json() == {"detail": "WRITE_REVIEW_REQUIRED"}
+    active = delete_trashed_note("active")
+    assert active.status_code == 409 and active.json() == {"error": "REMOTE_CHANGED"}
+    assert delete_trashed_note("later").json() == {"deleted": True}
+    # Only the uncertain note retains its reservation. Subsequent items get an
+    # independent decision, and no item is retried by the server.
+    assert [call[2]["object_id"] for call in station.mutations] == ["note1", "later"]
+    [pending] = store.pending_writes(OWNER)
+    assert pending["note_id"] == "note1" and pending["status"] == "uncertain"
+    assert station.permanently_deleted == {"note1", "later"}
+
+
+@pytest.mark.parametrize("failure", ["reject", "unchanged"])
+def test_permanent_trash_delete_does_not_report_success_when_still_present(harness, delete_trashed_note, failure):
+    station, store, _, _ = harness
+    station.note["recycle"] = True
+    station.fail = "reject" if failure == "reject" else None
+    station.corrupt = lambda remote: remote.permanently_deleted.clear()
+    response = delete_trashed_note()
+    assert response.status_code == 409 and response.json() == {"error": "WRITE_UNCERTAIN"}
+    assert not station.permanently_deleted and len(station.mutations) == 1
+    assert store.pending_writes(OWNER)[0]["status"] == "uncertain"
+
+
+def test_permanent_trash_delete_requires_session_origin_and_csrf(harness, delete_trashed_note):
+    station, store, _, _ = harness
+    station.note["recycle"] = True
+    assert delete_trashed_note(Origin="https://attacker.example").status_code == 403
+    assert delete_trashed_note(**{"X-CSRF-Token": "bad"}).status_code == 403
+    assert delete_trashed_note(Cookie="").status_code == 401
+    assert not station.mutations and not store.pending_writes(OWNER)
+
+
+def test_permanent_trash_delete_rejects_incomplete_absence_readback(harness, delete_trashed_note, monkeypatch):
+    station, store, _, _ = harness
+    station.note["recycle"] = True
+    original = station.handler
+
+    def incomplete_page(request):
+        if station.permanently_deleted and "method=list" in request.content.decode():
+            return station.ok({"total": 1, "offset": 0, "notes": []})
+        return original(request)
+
+    monkeypatch.setattr(station, "handler", incomplete_page)
+    response = delete_trashed_note()
+    assert response.status_code == 409 and response.json() == {"error": "WRITE_UNCERTAIN"}
+    assert len(station.mutations) == 1
+    assert store.pending_writes(OWNER)[0]["status"] == "uncertain"
+
+
+def test_explicit_restore_with_lost_receipt_is_verified_before_edit(harness):
+    station, store, post, client = harness
+    station.note.update(parent_id="system-recycle", old_parent_id="book1", recycle=True, attachment={})
+    station.reject_trashed_set = True
+    csrf = client.get("/api/auth/me").json()["csrf_token"]
+    headers = {"Origin": "http://testserver", "X-CSRF-Token": csrf}
+    edit = {"notebook_id": "book1", "version": "v1", "title": "edited", "html": "<p>edit</p>"}
+    before = client.put("/api/notes/note1", json=edit, headers=headers)
+    assert before.status_code == 403 and before.json() == {"error": "DOCUMENT_READ_ONLY"}
+    assert not station.mutations
+    station.fail = "lost"
+    station.corrupt = lambda remote: remote.note.update(parent_id="book1", old_parent_id=None)
+    restored = post({"kind": "note", "id": "note1", "action": "restore", "version": "v1"})
+    assert restored.status_code == 200 and restored.json() == {"ok": True}, restored.text
+    assert not store.pending_writes(OWNER)
+    station.fail = station.corrupt = None
+    current = client.get("/api/notes/note1").json()
+    assert current["version"] == "v2" and current["notebook_id"] == "book1" and not current["trashed"]
+    assert current["html"] == "<p>본문</p>"
+    saved = client.put("/api/notes/note1", json=dict(edit, version=current["version"]), headers=headers)
+    assert saved.status_code == 200 and saved.json()["html"] == "<p>edit</p>", saved.text
+    assert [call[1] for call in station.mutations] == ["restore", "set"]
+
+
+def test_explicit_restore_with_lost_receipt_preserves_review_when_content_changed(harness):
+    station, store, post, _ = harness
+    station.note["recycle"] = True
+    station.fail = "lost"
+    station.corrupt = lambda remote: remote.note.update(content="<p>concurrent edit</p>")
+    body = {"kind": "note", "id": "note1", "action": "restore", "version": "v1"}
+    response = post(body)
+    assert response.status_code == 409 and response.json() == {"error": "WRITE_UNCERTAIN"}
+    assert post(body).json() == {"detail": "WRITE_REVIEW_REQUIRED"}
+    assert len(station.mutations) == 1
+    assert store.pending_writes(OWNER)[0]["status"] == "uncertain"
 
 
 @pytest.mark.parametrize("content,status", [

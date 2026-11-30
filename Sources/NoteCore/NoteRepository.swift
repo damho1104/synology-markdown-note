@@ -281,8 +281,6 @@ public actor NoteRepository {
 
     @discardableResult public func save(_ input: NoteRecord, enqueue: Bool = true) throws -> NoteRecord {
         let enqueue = enqueue && input.notebookID != Notebook.localOnlyID
-        guard try blobs("SELECT CAST(local_id AS BLOB) FROM deleted_notes WHERE local_id=?", strings: [input.id.uuidString]).isEmpty else { throw RepositoryError(message: coreText("Permanently deleted notes cannot be saved again.")) }
-        if let id = input.remoteID, try isPermanentlyDeleted(remoteID: id) { throw RepositoryError(message: coreText("Permanently deleted notes cannot be saved again.")) }
         var result = input
         let current = try note(id: input.id)
         if let current {
@@ -315,6 +313,12 @@ public actor NoteRepository {
         result.lastError = nil
         let revision = NoteRevision(id: UUID(), noteID: result.id, number: result.revision, savedAt: result.modifiedAt, note: result)
         try transaction {
+            guard try blobs("SELECT CAST(local_id AS BLOB) FROM deleted_notes WHERE local_id=?", strings: [result.id.uuidString]).isEmpty else {
+                throw RepositoryError(message: coreText("Permanently deleted notes cannot be saved again."))
+            }
+            if let id = result.remoteID, try isPermanentlyDeleted(remoteID: id) {
+                throw RepositoryError(message: coreText("Permanently deleted notes cannot be saved again."))
+            }
             try write(result)
             try execute("INSERT INTO revisions VALUES (?,?,?,?)", values: [.text(revision.id.uuidString), .text(result.id.uuidString), .int(result.revision), .data(try encoder.encode(revision))])
             if enqueue {
@@ -360,6 +364,7 @@ public actor NoteRepository {
             try write(updated)
             return updated
         }
+        guard baseline == nil else { throw RepositoryError(message: coreText("This note was permanently deleted.")) }
         var imported = remote
         imported.listedVersion = remote.listedVersion ?? remote.serverVersion
         imported.syncState = .synced
@@ -403,8 +408,18 @@ public actor NoteRepository {
     public func syncAttempts() throws -> [SyncAttempt] {
         try blobs("SELECT payload FROM sync_attempts").map { try decoder.decode(SyncAttempt.self, from: $0) }
     }
+    public func syncAttemptNoteIDs() throws -> Set<UUID> {
+        let ids = try blobs("SELECT CAST(note_id AS BLOB) FROM sync_attempts")
+        return Set(ids.compactMap { UUID(uuidString: String(decoding: $0, as: UTF8.self)) })
+    }
+
     public func beginSync(_ attempt: SyncAttempt) throws {
-        try execute("INSERT OR REPLACE INTO sync_attempts VALUES (?,?)", values: [.text(attempt.note.id.uuidString), .data(try encoder.encode(attempt))])
+        try transaction {
+            guard try note(id: attempt.note.id) != nil else {
+                throw RepositoryError(message: coreText("This note was permanently deleted."))
+            }
+            try execute("INSERT OR REPLACE INTO sync_attempts VALUES (?,?)", values: [.text(attempt.note.id.uuidString), .data(try encoder.encode(attempt))])
+        }
     }
     public func discardAttempt(noteID: UUID) throws {
         try execute("DELETE FROM sync_attempts WHERE note_id=?", values: [.text(noteID.uuidString)])
@@ -557,22 +572,57 @@ public actor NoteRepository {
         try !blobs("SELECT CAST(local_id AS BLOB) FROM deleted_notes WHERE remote_id=?", strings: [remoteID]).isEmpty
     }
 
-    /// Called only after NAS confirms absence. Shared cache files survive.
-    public func purgeConfirmedTrash(noteID: UUID, remoteID: String) throws -> [NoteAttachment] {
-        guard let note = try note(id: noteID), note.isTrashed, note.remoteID == remoteID else { throw RepositoryError(message: coreText("Only notes in the Trash can be permanently deleted.")) }
-        guard try !pendingOperations().contains(where: { $0.noteID == noteID }),
-              try !syncAttempts().contains(where: { $0.note.id == noteID }) else { throw RepositoryError(message: coreText("Review pending changes first.")) }
-        let candidates = note.attachments + (try revisions(noteID: noteID).flatMap { $0.note.attachments })
+    public func purgeConfirmedTrash(noteID: UUID, remoteID: String, revision: Int? = nil) throws -> [NoteAttachment] {
+        try purgeNote(noteID: noteID, revision: revision, confirmedRemoteID: remoteID, allowUnverifiedTrash: false)
+    }
+
+    public func purgeLocalDraft(noteID: UUID, revision: Int, allowUnverifiedTrash: Bool = false) throws -> [NoteAttachment] {
+        try purgeNote(noteID: noteID, revision: revision, confirmedRemoteID: nil, allowUnverifiedTrash: allowUnverifiedTrash)
+    }
+
+    private func purgeNote(noteID: UUID, revision: Int?, confirmedRemoteID: String?,
+                           allowUnverifiedTrash: Bool) throws -> [NoteAttachment] {
+        var unused: [NoteAttachment] = []
         try transaction {
-            try execute("INSERT OR REPLACE INTO deleted_notes VALUES (?,?)", values: [.text(noteID.uuidString), .text(remoteID)])
-            for table in ["revisions", "operations", "sync_attempts"] { try execute("DELETE FROM \(table) WHERE note_id=?", values: [.text(noteID.uuidString)]) }
+            guard let note = try note(id: noteID), revision == nil || note.revision == revision else {
+                throw RepositoryError(message: coreText("Review pending changes first."))
+            }
+            let attempt = try blobs("SELECT payload FROM sync_attempts WHERE note_id=?", strings: [noteID.uuidString])
+            if let confirmedRemoteID {
+                guard note.isTrashed, note.remoteID == confirmedRemoteID else {
+                    throw RepositoryError(message: coreText("Only notes in the Trash can be permanently deleted."))
+                }
+            } else if allowUnverifiedTrash {
+                guard note.isTrashed else {
+                    throw RepositoryError(message: coreText("Only notes in the Trash can be permanently deleted."))
+                }
+            } else {
+                let operation = try blobs("SELECT payload FROM operations WHERE note_id=?", strings: [noteID.uuidString])
+                    .first.map { try decoder.decode(PendingOperation.self, from: $0) }
+                guard note.remoteID == nil, attempt.isEmpty,
+                      operation?.state != .uncertain, operation?.state != .conflict else {
+                    throw SyncError.trashUncertain
+                }
+            }
+            let history = try revisions(noteID: noteID)
+            if confirmedRemoteID == nil, !allowUnverifiedTrash, history.contains(where: { $0.note.remoteID != nil }) {
+                throw SyncError.trashUncertain
+            }
+            let candidates = note.attachments + history.flatMap { $0.note.attachments }
+            try execute("INSERT OR REPLACE INTO deleted_notes VALUES (?,?)",
+                        values: [.text(noteID.uuidString), confirmedRemoteID.map(Value.text) ?? .null])
+            for table in ["revisions", "operations", "sync_attempts"] {
+                try execute("DELETE FROM \(table) WHERE note_id=?", values: [.text(noteID.uuidString)])
+            }
             try execute("DELETE FROM notes WHERE id=?", values: [.text(noteID.uuidString)])
+
+            let remainingNotes = try blobs("SELECT body FROM notes").map { try decoder.decode(NoteRecord.self, from: $0) }
+            let remainingHistory = try blobs("SELECT payload FROM revisions").map { try decoder.decode(NoteRevision.self, from: $0) }
+            let referenced = Set((remainingNotes.flatMap(\.attachments) + remainingHistory.flatMap { $0.note.attachments }).map(\.filename))
+            var seen = Set<String>()
+            unused = candidates.filter { !referenced.contains($0.filename) && seen.insert($0.filename).inserted }
         }
-        let remainingNotes = try blobs("SELECT body FROM notes").map { try decoder.decode(NoteRecord.self, from: $0) }
-        let remainingHistory = try blobs("SELECT payload FROM revisions").map { try decoder.decode(NoteRevision.self, from: $0) }
-        let referenced = Set((remainingNotes.flatMap(\.attachments) + remainingHistory.flatMap { $0.note.attachments }).map(\.filename))
-        var seen = Set<String>()
-        return candidates.filter { !referenced.contains($0.filename) && seen.insert($0.filename).inserted }
+        return unused
     }
 
     public func setNotebooks(_ notebooks: [Notebook]) throws {

@@ -34,6 +34,269 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); setLan
 function mount(onLogout = async () => {}, workspaceStatus: Status = status) { return render(<Workspace session={session} status={workspaceStatus} onLogout={onLogout} onSessionExpired={() => {}} />) }
 async function edit() { await screen.findByLabelText('노트 제목'); const split = screen.queryByRole('button', {name: '분할'}); if (split) fireEvent.click(split); fireEvent.change(screen.getByLabelText('노트 제목'), {target: {value: '수정 제목'}}) }
 
+const trashDraftKey = (id: string) => `synonote:web-draft:["https://nas.example","alice"]:note:${id}`
+const trashed = {...note, trashed: true, editable: false, read_only_reason: "TRASHED"}
+const heldTrashDraft = {key:"note:note1", title:"Draft in Trash", html:note.html, notebook_id:note.notebook_id,
+  version:note.version, review_required:true}
+
+it("empties the Trash once, continues after failure and counts only confirmed deletions", async () => {
+  setLanguage("en")
+  window.history.replaceState({}, "", "/?f=trash")
+  const second = {...trashed, id: "note2", title: "Second trashed note"}
+  sessionStorage.setItem(trashDraftKey("note1"), JSON.stringify(heldTrashDraft))
+  sessionStorage.setItem(trashDraftKey("note2"), JSON.stringify({...heldTrashDraft, key: "note:note2"}))
+  const original = vi.mocked(fetch).getMockImplementation()!
+  const attempts: string[] = []
+  vi.mocked(fetch).mockImplementation(async (path, init) => {
+    if (path === "/api/notes") return Response.json({notes: attempts.includes("note2") ? [trashed] : [trashed, second, note]})
+    if (init?.method !== "DELETE") return original(path, init)
+    const id = String(path).split("/")[3]
+    attempts.push(id)
+    expect(sessionStorage.getItem(trashDraftKey(id))).toBeTruthy()
+    return id === "note1" ? Response.json({error: "NAS_UNAVAILABLE"}, {status: 503}) : Response.json({deleted: true})
+  })
+  mount()
+  fireEvent.click(await screen.findByRole("button", {name: "Empty Trash"}))
+  await screen.findByText("Deleted: 1 · Remaining: 1")
+  expect(window.confirm).toHaveBeenCalledOnce()
+  expect(attempts).toEqual(["note1", "note2"])
+  expect(sessionStorage.getItem(trashDraftKey("note1"))).toBeTruthy()
+  expect(sessionStorage.getItem(trashDraftKey("note2"))).toBeNull()
+})
+
+it("offers confirmed browser-only removal individually after NAS status cannot be checked", async () => {
+  setLanguage("en")
+  window.history.replaceState({}, "", "/?f=trash&note=note1")
+  sessionStorage.setItem(trashDraftKey("note1"), JSON.stringify(heldTrashDraft))
+  const original = vi.mocked(fetch).getMockImplementation()!
+  const deletions = vi.fn()
+  vi.mocked(fetch).mockImplementation(async (path, init) => {
+    if (path === "/api/notes") return Response.json({notes: [trashed]})
+    if (path === "/api/notes/note1" && !init?.method) return Response.json(trashed)
+    if (init?.method === "DELETE") {
+      deletions()
+      return Response.json({error: "NAS_UNAVAILABLE"}, {status: 503})
+    }
+    return original(path, init)
+  })
+  mount()
+  fireEvent.click(await screen.findByRole("button", {name: "Permanently Delete"}))
+  const remove = await screen.findByRole("button", {name: "Remove Draft from This Browser"})
+  expect(sessionStorage.getItem(trashDraftKey("note1"))).toBeTruthy()
+  vi.mocked(window.confirm).mockReturnValueOnce(false)
+  fireEvent.click(remove)
+  expect(sessionStorage.getItem(trashDraftKey("note1"))).toBeTruthy()
+  fireEvent.click(remove)
+  expect(window.confirm).toHaveBeenLastCalledWith(expect.stringContaining("A copy may remain on the NAS"))
+  await waitFor(() => expect(sessionStorage.getItem(trashDraftKey("note1"))).toBeNull())
+  expect(deletions).toHaveBeenCalledOnce()
+  expect(screen.getByRole("button", {name: /기존 제목/})).toBeTruthy()
+})
+
+it.each(["NOTE_NOT_FOUND", "TRASH_STATUS_UNAVAILABLE"])(
+  "keeps healthy NAS Trash rows for missing drafts and requires individual confirmation for %s",
+  async code => {
+    setLanguage("en")
+    window.history.replaceState({}, "", "/?f=trash")
+    sessionStorage.setItem(trashDraftKey("note1"), JSON.stringify({...heldTrashDraft, trash_observed:true, trash_version:"v1"}))
+    const original = vi.mocked(fetch).getMockImplementation()!
+    const second = {...trashed, id:"note2", title:"Other trashed note"}
+    const deletes: string[] = []
+    vi.mocked(fetch).mockImplementation(async (path, init) => {
+      if (init?.method === "DELETE") {
+        deletes.push(String(path))
+        return String(path).includes("/note1/")
+          ? Response.json({detail:code}, {status: code === "NOTE_NOT_FOUND" ? 404 : 503})
+          : Response.json({deleted:true})
+      }
+      if (path === "/api/notes") return Response.json({notes:deletes.length ? [] : [second]})
+      if (path === "/api/notes/note1") return code === "NOTE_NOT_FOUND"
+        ? Response.json({detail:code}, {status:404}) : Response.json(trashed)
+      return original(path, init)
+    })
+    const {container} = mount()
+    await waitFor(() => expect(container.querySelector('.nas-connection-status[data-connected="true"]')).toBeTruthy())
+    fireEvent.click(await screen.findByRole("button", {name:"Empty Trash"}))
+    await screen.findByText("Deleted: 1 · Remaining: 1")
+    expect(window.confirm).toHaveBeenLastCalledWith(expect.stringContaining("Attempt to empty 2 items"))
+    expect(deletes).toEqual(["/api/notes/note2/trash?version=v1"])
+    expect(sessionStorage.getItem(trashDraftKey("note1"))).toBeTruthy()
+    fireEvent.click(await screen.findByRole("button", {name:/Draft in Trash/}))
+    fireEvent.click(await screen.findByRole("button", {name:"Permanently Delete"}))
+    await waitFor(() => expect(deletes).toContain("/api/notes/note1/trash?version=v1"))
+    fireEvent.click(await screen.findByRole("button", {name:"Remove Draft from This Browser"}))
+    await waitFor(() => expect(sessionStorage.getItem(trashDraftKey("note1"))).toBeNull())
+  },
+)
+
+it.each(["pending", "uncertain"])(
+  "allows an unavailable held Trash item to be cleared only after a non-running %s journal",
+  async journalStatus => {
+    setLanguage("en")
+    window.history.replaceState({}, "", "/?f=trash&note=note1")
+    sessionStorage.setItem(trashDraftKey("note1"), JSON.stringify(heldTrashDraft))
+    const original = vi.mocked(fetch).getMockImplementation()!
+    let rejected = false
+    let noteReadAfterRejection = false
+    vi.mocked(fetch).mockImplementation(async (path, init) => {
+      if (init?.method === "DELETE") {
+        rejected = true
+        return Response.json({detail:"WRITE_REVIEW_REQUIRED"}, {status:409})
+      }
+      if (path === "/api/notes") return Response.json({notes:[trashed]})
+      if (path === "/api/notes/note1") {
+        if (!rejected) return Response.json(trashed)
+        noteReadAfterRejection = true
+        return Response.json({detail:"NOTE_NOT_FOUND"}, {status:404})
+      }
+      if (path === "/api/writes") return Response.json({operations:rejected ? [{
+        operation_id:"op", target:"note1", note_id:"note1", title:"Remote save", status:journalStatus, created: Date.now() / 1000,
+      }] : []})
+      return original(path, init)
+    })
+    mount()
+    fireEvent.click(await screen.findByRole("button", {name:"Permanently Delete"}))
+    await screen.findByText("Remote save", {exact:false})
+    if (journalStatus === "pending") {
+      expect(screen.queryByRole("button", {name:"Remove Draft from This Browser"})).toBeNull()
+      expect(noteReadAfterRejection).toBe(false)
+      expect(sessionStorage.getItem(trashDraftKey("note1"))).toBeTruthy()
+    } else {
+      fireEvent.click(await screen.findByRole("button", {name:"Remove Draft from This Browser"}))
+      await waitFor(() => expect(sessionStorage.getItem(trashDraftKey("note1"))).toBeNull())
+    }
+  },
+)
+
+it.each([false, true])("preserves the draft when NAS Trash state or version changed (still trashed: %s)", async stillTrashed => {
+  setLanguage("en")
+  window.history.replaceState({}, "", "/?f=trash&note=note1")
+  sessionStorage.setItem(trashDraftKey("note1"), JSON.stringify(heldTrashDraft))
+  const original = vi.mocked(fetch).getMockImplementation()!
+  let sent = false
+  const updated = {...trashed, version:"v2", trashed:stillTrashed}
+  vi.mocked(fetch).mockImplementation(async (path, init) => {
+    if (init?.method === "DELETE") {
+      expect(path).toBe("/api/notes/note1/trash?version=v1")
+      sent = true
+      return Response.json({error:"REMOTE_CHANGED"}, {status:409})
+    }
+    if (path === "/api/notes") return Response.json({notes:[sent ? updated : trashed]})
+    if (path === "/api/notes/note1") return Response.json(sent ? updated : trashed)
+    return original(path, init)
+  })
+  mount()
+  fireEvent.click(await screen.findByRole("button", {name:"Permanently Delete"}))
+  await waitFor(() => expect(vi.mocked(fetch).mock.calls.filter(([path]) => path === "/api/notes/note1").length).toBeGreaterThan(1))
+  expect(screen.queryByRole("button", {name:"Remove Draft from This Browser"})).toBeNull()
+  expect(sessionStorage.getItem(trashDraftKey("note1"))).toContain("Draft in Trash")
+  if (!stillTrashed) expect(screen.queryByRole("button", {name:"Permanently Delete"})).toBeNull()
+})
+
+it("rechecks the NAS version before removing a browser draft after a delete rejection", async () => {
+  setLanguage("en")
+  window.history.replaceState({}, "", "/?f=trash&note=note1")
+  const key = trashDraftKey("note1")
+  sessionStorage.setItem(key, JSON.stringify(heldTrashDraft))
+  const original = vi.mocked(fetch).getMockImplementation()!
+  let restored = false
+  vi.mocked(fetch).mockImplementation(async (path, init) => {
+    if (init?.method === "DELETE") return Response.json({detail:"TRASH_STATUS_UNAVAILABLE"}, {status:503})
+    if (path === "/api/notes") return Response.json({notes:[trashed]})
+    if (path === "/api/notes/note1") return Response.json(restored ? {...note, version:"v2"} : trashed)
+    return original(path, init)
+  })
+  mount()
+  fireEvent.click(await screen.findByRole("button", {name:"Permanently Delete"}))
+  const remove = await screen.findByRole("button", {name:"Remove Draft from This Browser"})
+  restored = true
+  fireEvent.click(remove)
+  await waitFor(() => expect(screen.queryByRole("button", {name:"Permanently Delete"})).toBeNull())
+  expect(sessionStorage.getItem(key)).toContain("Draft in Trash")
+})
+
+it("empties verified browser Trash on a read-only server without requesting remote deletion", async () => {
+  setLanguage("en")
+  window.history.replaceState({}, "", "/?f=trash")
+  const key = 'synonote:web-draft:["https://nas.example","alice"]:local-trash:local1'
+  sessionStorage.setItem(key, JSON.stringify({key:"local-trash:local1", notebook_id:"book1", title:"Browser Trash",
+    html:"<p></p>", markdown:"unsent", client_request_id:"local1", local_trash:true}))
+  const original = vi.mocked(fetch).getMockImplementation()!
+  vi.mocked(fetch).mockImplementation(async (path, init) => path === "/api/notes"
+    ? Response.json({notes:[trashed]}) : original(path, init))
+  mount(undefined, {...status, read_only:true})
+  await screen.findByRole("button", {name:/기존 제목/})
+  fireEvent.click(screen.getByRole("button", {name:"Empty Trash"}))
+  await screen.findByText("Deleted: 1 · Remaining: 1")
+  expect(sessionStorage.getItem(key)).toBeNull()
+  expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false)
+})
+
+it("lists persisted conflict drafts and rechecks only the selected note", async () => {
+  setLanguage("en")
+  window.history.replaceState({}, "", "/?f=sync-hold")
+  sessionStorage.setItem(trashDraftKey("note1"), JSON.stringify({...heldTrashDraft,
+    title: "Conflicting local title", review_required: false, sync_issue: "conflict"}))
+  mount()
+  const row = await screen.findByRole("button", {name: /Conflicting local title.*Sync conflict/})
+  fireEvent.click(row)
+  const check = await screen.findByRole("button", {name: "Check This Note Again"})
+  const previousReads = vi.mocked(fetch).mock.calls.filter(([path]) => path === "/api/notes/note1").length
+  fireEvent.click(check)
+  await screen.findByText("Version conflict · Your draft was kept")
+  expect(vi.mocked(fetch).mock.calls.filter(([path]) => path === "/api/notes/note1")).toHaveLength(previousReads + 1)
+  expect(writes).toEqual([])
+  expect(sessionStorage.getItem(trashDraftKey("note1"))).toContain("Conflicting local title")
+})
+
+it("preserves the local conflict copy when the user opens the NAS version", async () => {
+  setLanguage("en")
+  window.history.replaceState({}, "", "/?f=sync-hold&note=note1")
+  const key = trashDraftKey("note1")
+  sessionStorage.setItem(key, JSON.stringify({...heldTrashDraft, title:"Local conflict", version:"v0",
+    review_required:false, sync_issue:"conflict"}))
+  mount()
+  fireEvent.click(await screen.findByRole("button", {name:"Check This Note Again"}))
+  fireEvent.click(await screen.findByRole("button", {name:"Use NAS Version and Keep Draft Copy"}))
+  await waitFor(() => expect(sessionStorage.getItem(key)).toBeNull())
+  const archive = Object.keys(sessionStorage).find(key => key.startsWith(trashDraftKey("note1") + ":held:"))
+  expect(archive && sessionStorage.getItem(archive)).toContain("Local conflict")
+  expect(writes).toEqual([])
+})
+
+it("does not offer to cancel sync on a create with an unresolved receipt", async () => {
+  setLanguage("en")
+  window.history.replaceState({}, "", "/?f=sync-hold&n=book1&new=1")
+  const key = 'synonote:web-draft:["https://nas.example","alice"]:new:book1'
+  sessionStorage.setItem(key, JSON.stringify({key:"new:book1", notebook_id:"book1", title:"Uncertain draft",
+    html:"<p></p>", markdown:"body", client_request_id:"local1", review_required:true,
+    create_sent:{title:"Uncertain draft", html:"<p></p>", markdown:"body"}}))
+  const original = vi.mocked(fetch).getMockImplementation()!
+  vi.mocked(fetch).mockImplementation(async (path, init) => path === "/api/creates/local1"
+    ? Response.json({status:"uncertain", operation_id:"op1"}) : original(path, init))
+  mount()
+  await screen.findByRole("button", {name:"Check This Note Again"})
+  expect(screen.queryByRole("button", {name:"Cancel Sync and Delete from This Browser"})).toBeNull()
+  expect(screen.queryByRole("button", {name:"Keep Only in This Browser"})).toBeNull()
+  expect(sessionStorage.getItem(key)).toContain("Uncertain draft")
+})
+
+it("can keep a never-submitted draft in browser Trash and deletes it without a NAS mutation", async () => {
+  setLanguage("en")
+  window.history.replaceState({}, "", "/?f=sync-hold&n=book1&new=1")
+  const key = 'synonote:web-draft:["https://nas.example","alice"]:new:book1'
+  sessionStorage.setItem(key, JSON.stringify({key: "new:book1", notebook_id: "book1", title: "Browser draft",
+    html: "<p></p>", markdown: "unsent", client_request_id: "local1", resume_paused: true}))
+  mount()
+  fireEvent.click(await screen.findByRole("button", {name: "Keep Only in This Browser"}))
+  expect(sessionStorage.getItem(key)).toBeNull()
+  fireEvent.click(screen.getByRole("button", {name: "Trash"}))
+  fireEvent.click(await screen.findByRole("button", {name: /Browser draft/}))
+  fireEvent.click(await screen.findByRole("button", {name: "Cancel Sync and Delete from This Browser"}))
+  await waitFor(() => expect(screen.queryByRole("button", {name: /Browser draft/})).toBeNull())
+  expect(vi.mocked(fetch).mock.calls.some(([, init]) => ["POST", "PUT", "DELETE"].includes(init?.method ?? ""))).toBe(false)
+})
+
 it("waits for a Markdown note being published by another client and opens it automatically", async () => {
   const staged = {...note, editable: false, html: "<p>Temporary HTML from NAS</p>",
     read_only_reason: "WRITE_IN_PROGRESS", write_in_progress: true}

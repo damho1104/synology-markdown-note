@@ -7,7 +7,6 @@ struct NoteStationWrite: Sendable {
     var notebookID: String?
     var html: String?
     var tags: [String]?
-    var recycle: Bool?
 }
 struct NoteStationUpload: Sendable {
     var name: String

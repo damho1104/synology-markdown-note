@@ -10,8 +10,11 @@ extension LibraryStore {
         guard let client, isConnected else { throw NoteStationError.notConnected }
         let generation = accountGeneration, connection = connectionGeneration, repo = repository
         let directory = root.appendingPathComponent(profile.storageKey).appendingPathComponent("notebook-migration")
-        var oldBooks = try await repo.notebooks().filter { !isNASNotebook($0.id) }
-        for row in try await repo.listNotes() where !isNASNotebook(row.notebookID) && !oldBooks.contains(where: { $0.id == row.notebookID }) {
+        func isLegacyNotebook(_ id: String) -> Bool {
+            id != Notebook.localOnlyID && !isNASNotebook(id)
+        }
+        var oldBooks = try await repo.notebooks().filter { isLegacyNotebook($0.id) }
+        for row in try await repo.listNotes() where isLegacyNotebook(row.notebookID) && !oldBooks.contains(where: { $0.id == row.notebookID }) {
             oldBooks.append(Notebook(id: row.notebookID, name: appText("My Notebook")))
         }
         for oldBook in oldBooks {

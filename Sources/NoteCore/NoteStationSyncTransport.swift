@@ -60,6 +60,26 @@ public actor NoteStationSyncTransport: SyncTransport {
 
     private struct Journal: Codable {
         enum Phase: String, Codable { case prepared, staging, staged, body, bodySaved, publishing, published }
+        struct TrashChange: Codable {
+            var version: String
+            var parent: String
+            var destination: String
+            var htmlFingerprint: String
+            var attachments: [RemoteAttachment]
+            var awaitingReadback = false
+            var confirmed = false
+            var moveBaseVersion: String?
+        }
+        struct PreWriteRestore: Codable {
+            var summary: RemoteNoteSummary
+            var htmlFingerprint: String
+            var attachments: [RemoteAttachment]
+            var awaitingReadback = false
+            var restoredVersion: String?
+        }
+        var preWriteRestore: PreWriteRestore?
+        var restoredNotebookID: String?
+        var trashChange: TrashChange?
         var phase: Phase = .prepared
         var operationID: UUID
         var documentID: UUID
@@ -73,6 +93,8 @@ public actor NoteStationSyncTransport: SyncTransport {
         var preparedHTML: String?
         var finalSource: Data?
         var finalVersion: String?
+        var publicationAttachments: [RemoteAttachment]?
+        var restoreSourceNotebookID: String?
         var bindings: [String: String] = [:]
         var removed: [String] = []
         var removedUserAttachments: [String]?
@@ -138,7 +160,7 @@ public actor NoteStationSyncTransport: SyncTransport {
 
     public func reconcile(_ attempt: SyncAttempt) async throws -> SyncReconciliation {
         guard var journal = try load(attempt.operation.id) else { return .notApplied }
-        if journal.phase == .prepared { return .notApplied }
+        if journal.phase == .prepared, journal.preWriteRestore == nil { return .notApplied }
         let remote: RemoteNote
         if let id = journal.remoteID {
             remote = try await read(id)
@@ -170,7 +192,8 @@ public actor NoteStationSyncTransport: SyncTransport {
             journal.phase = .staged
             try save(journal)
         }
-        if journal.phase == .body, journal.bodyVersion == nil, remote.summary.version != journal.stageVersion {
+        if journal.phase == .body, journal.bodyVersion == nil, journal.preWriteRestore == nil,
+           remote.summary.version != journal.stageVersion {
             // Content may already have reached NAS, but no acknowledged base for
             // the source publication exists. Preserve the local attempt.
             return .unknown
@@ -217,7 +240,10 @@ public actor NoteStationSyncTransport: SyncTransport {
         let note = attempt.note
         let files = userAssets(verified, documentID: journal.documentID)
         if journal.phase == .prepared {
-                let current = try await journal.remoteID.asyncMap { try await read($0) }
+                var current: RemoteNote?
+                if let id = journal.remoteID {
+                    current = try await restoreBeforeWrite(&journal, current: read(id), note: note)
+                }
                 if let current, current.summary.version != journal.baseVersion { throw SyncError.remoteChanged(try await snapshot(current)) }
                 var uploads = files.filter { asset, _ in !((asset.remoteID).map { id in current?.attachments.contains(where: { $0.id == id }) == true } ?? false) }
                     .map { asset, data in NoteStationUpload(name: asset.name, mimeType: mime(asset.name), bytes: data, reference: asset.id.uuidString) }
@@ -243,29 +269,41 @@ public actor NoteStationSyncTransport: SyncTransport {
         }
         guard let id = journal.remoteID else { throw SyncError.uncertain }
         if journal.phase == .staged {
-            let current = try await read(id)
+            let current = try await restoreBeforeWrite(&journal, current: read(id), note: note)
             guard current.summary.version == journal.stageVersion else { throw SyncError.remoteChanged(try await snapshot(current)) }
             journal.bindings = try await bindAndVerify(files, in: current)
             journal.preparedHTML = try await html(note, remoteID: id, bindings: journal.bindings)
             journal.phase = .body; try save(journal)
         }
         if journal.phase == .body {
-            let current = try await read(id)
+            let current = try await restoreBeforeWrite(&journal, current: read(id), note: note)
             guard current.summary.version == journal.stageVersion else { throw SyncError.remoteChanged(try await snapshot(current)) }
-            do {
-                let receipt = try await client.applyWrite(NoteStationWrite(objectID: id, baseVersion: journal.stageVersion,
-                    title: note.title, notebookID: note.notebookID,
-                    html: note.mode == .original && journal.preparedHTML == journal.initialHTML ? nil : journal.preparedHTML,
-                    tags: note.tags, recycle: note.isTrashed), deleting: note.mode == .original ? journal.removed : [])
-                journal.bodyVersion = receipt.version; journal.phase = .bodySaved; try save(journal)
-            } catch NoteStationError.versionConflict { throw SyncError.remoteChanged(try await fetch(remoteID: id)) }
+            if current.summary.isTrashed, !note.isTrashed, current.summary.notebookID != note.notebookID,
+               current.summary.syncNotebookID != note.notebookID {
+                journal.restoreSourceNotebookID = current.summary.syncNotebookID
+                try save(journal)
+            }
+            if journal.preWriteRestore?.restoredVersion != nil, note.mode == .original,
+               current.html == journal.preparedHTML, journal.removed.isEmpty,
+               metadataBeforeTrashMatches(current.summary, note: note, journal: journal) {
+                journal.bodyVersion = current.summary.version
+            } else {
+                do {
+                    let receipt = try await client.applyWrite(NoteStationWrite(objectID: id, baseVersion: journal.stageVersion,
+                        title: note.title, notebookID: current.summary.isTrashed ? nil : journal.restoredNotebookID ?? note.notebookID,
+                        html: note.mode == .original && journal.preparedHTML == journal.initialHTML ? nil : journal.preparedHTML,
+                        tags: note.tags), deleting: note.mode == .original ? journal.removed : [])
+                    journal.bodyVersion = receipt.version
+                } catch NoteStationError.versionConflict { throw SyncError.remoteChanged(try await fetch(remoteID: id)) }
+            }
+            journal.phase = .bodySaved; try save(journal)
         }
         if journal.phase == .bodySaved {
             let current = try await read(id)
             guard current.summary.version == journal.bodyVersion else { throw SyncError.remoteChanged(try await snapshot(current)) }
             guard let expected = journal.preparedHTML,
                   ServerHTMLComparison.matches(expected, current.html, allowsCodeNormalization: note.mode == .markdown && note.activeBlocks.isEmpty),
-                  metadataMatches(current.summary, note: note) else { throw SyncError.verificationFailed }
+                  metadataBeforeTrashMatches(current.summary, note: note, journal: journal) else { throw SyncError.verificationFailed }
             if note.mode == .original {
                 journal.finalVersion = journal.bodyVersion; journal.phase = .published; try save(journal)
             } else {
@@ -278,7 +316,9 @@ public actor NoteStationSyncTransport: SyncTransport {
                     if let source = try? SourceEnvelope.decode(bytes), source.documentID == journal.documentID,
                        !source.isStaging || source.operationID == attempt.operation.id { removed.append(file.id) }
                 }
-                journal.removed = Array(Set(removed)).sorted(); journal.phase = .publishing; try save(journal)
+                journal.removed = Array(Set(removed)).sorted()
+                journal.publicationAttachments = current.attachments.filter { !journal.removed.contains($0.id) }
+                journal.phase = .publishing; try save(journal)
             }
         }
         if journal.phase == .publishing {
@@ -308,17 +348,54 @@ public actor NoteStationSyncTransport: SyncTransport {
     private func finishConfirmed(_ journal: inout Journal, attempt: SyncAttempt, verified: [(NoteAttachment, Data)]) async throws -> SyncRemoteSnapshot {
         guard let id = journal.remoteID else { throw SyncError.uncertain }
         var current = try await read(id)
-        guard metadataMatches(current.summary, note: attempt.note) else { throw SyncError.remoteChanged(try await snapshot(current)) }
-        if attempt.note.mode == .markdown {
-            guard try await publishedSource(current, attempt: attempt) != nil else { throw SyncError.verificationFailed }
+        let note = attempt.note
+        // Legacy journals reached this point before applying the trash state.
+        // An unmatched version can only be adopted with the publication marker
+        // or the recorded proof of this attempt's trash command.
+        if journal.trashChange == nil, current.summary.isTrashed != note.isTrashed,
+           let version = journal.finalVersion, current.summary.version != version {
+            throw SyncError.remoteChanged(try await snapshot(current))
+        }
+        if note.mode == .markdown {
+            guard let expected = journal.finalSource,
+                  try await publishedSource(current, attempt: attempt, matching: expected) != nil else {
+                throw SyncError.verificationFailed
+            }
             _ = try await bindAndVerify(userAssets(verified, documentID: journal.documentID), in: current, bindings: journal.bindings)
-        } else { guard current.html == journal.preparedHTML else { throw SyncError.remoteChanged(try await snapshot(current)) } }
-        if !attempt.note.isTrashed, current.summary.isFavorite != attempt.note.isFavorite {
-            try await client.setFavorite(noteID: id, favorite: attempt.note.isFavorite)
+            if journal.finalVersion == nil, journal.trashChange == nil {
+                if let expectedFiles = journal.publicationAttachments {
+                    let knownIDs = Set(expectedFiles.map(\.id))
+                    let retained = current.attachments.filter { knownIDs.contains($0.id) }
+                    let added = current.attachments.filter { !knownIDs.contains($0.id) }
+                    guard Set(retained) == Set(expectedFiles), added.count == 1, added.first?.name == "synology-note-source-\(journal.documentID).md" else {
+                        throw SyncError.remoteChanged(try await snapshot(current))
+                    }
+                } else if current.summary.isTrashed != note.isTrashed {
+                    throw SyncError.trashUncertain
+                }
+            }
+        } else {
+            guard current.html == journal.preparedHTML else { throw SyncError.remoteChanged(try await snapshot(current)) }
+        }
+        guard !current.attachments.contains(where: { journal.removed.contains($0.id) }) else { throw SyncError.verificationFailed }
+        current = try await finishTrashChange(&journal, current: current, note: note)
+        if journal.restoreSourceNotebookID != nil {
+            current = try await finishMoveAfterRestore(&journal, current: current, note: note)
+        }
+        let expectedNotebook = journal.restoredNotebookID
+            ?? (journal.restoreSourceNotebookID == nil ? journal.trashChange?.destination : note.notebookID)
+        if !note.isTrashed, current.summary.isFavorite != note.isFavorite {
+            try await client.setFavorite(noteID: id, favorite: note.isFavorite)
             current = try await read(id)
         }
-        guard metadataMatches(current.summary, note: attempt.note), attempt.note.isTrashed || current.summary.isFavorite == attempt.note.isFavorite else { throw SyncError.verificationFailed }
-        if attempt.note.mode == .markdown, try await publishedSource(current, attempt: attempt) == nil { throw SyncError.remoteChanged(try await snapshot(current)) }
+        guard contentMetadataMatches(current.summary, note: note, notebookID: expectedNotebook),
+              current.summary.isTrashed == note.isTrashed,
+              note.isTrashed || current.summary.isFavorite == note.isFavorite else { throw SyncError.verificationFailed }
+        if note.mode == .markdown, try await publishedSource(current, attempt: attempt) == nil { throw SyncError.remoteChanged(try await snapshot(current)) }
+        if note.mode == .original, current.html != journal.preparedHTML { throw SyncError.remoteChanged(try await snapshot(current)) }
+        if let change = journal.trashChange, !unchangedContent(current, since: change) {
+            throw SyncError.remoteChanged(try await snapshot(current))
+        }
         guard !current.attachments.contains(where: { journal.removed.contains($0.id) }) else { throw SyncError.verificationFailed }
         var result = try await snapshot(current)
         if attempt.note.mode == .markdown, result.source != journal.finalSource {
@@ -328,15 +405,21 @@ public actor NoteStationSyncTransport: SyncTransport {
         // A newer local revision may have restored a removed user asset with
         // undo. Only protocol-source pruning is forced onto that newer revision;
         // user assets stay pending and will upload again if their NAS ID is gone.
+        if journal.trashChange != nil || journal.restoredNotebookID != nil,
+           !note.isTrashed, current.summary.notebookID != note.notebookID {
+            result.restoredFromNotebookID = note.notebookID
+        }
+        result.restoredBeforeWrite = journal.preWriteRestore?.restoredVersion != nil ? true : nil
         result.removedAttachmentIDs = journal.removed.filter { !(journal.removedUserAttachments ?? []).contains($0) }
         cache[id] = result
         return result
     }
 
-    private func publishedSource(_ remote: RemoteNote, attempt: SyncAttempt) async throws -> SourceEnvelope? {
+    private func publishedSource(_ remote: RemoteNote, attempt: SyncAttempt, matching expected: Data? = nil) async throws -> SourceEnvelope? {
         for file in remote.attachments where file.name.hasSuffix(".md") {
             let bytes = try await client.download(fileID: file.id, noteID: remote.summary.id)
-            if let source = try? SourceEnvelope.decode(bytes), source.documentID == (attempt.note.sourceDocumentID ?? attempt.note.id),
+            if expected == nil || bytes == expected,
+               let source = try? SourceEnvelope.decode(bytes), source.documentID == (attempt.note.sourceDocumentID ?? attempt.note.id),
                source.operationID == attempt.operation.id, source.matches(html: remote.html),
                Data(source.markdown.utf8) == Data(attempt.note.markdown.utf8), source.blocks == attempt.note.activeBlocks { return source }
         }
@@ -368,9 +451,197 @@ public actor NoteStationSyncTransport: SyncTransport {
         result.summary.isFavorite = try await client.favoriteStatus(noteID: id)
         return result
     }
-    private func metadataMatches(_ summary: RemoteNoteSummary, note: NoteRecord) -> Bool {
-        summary.title == note.title && summary.notebookID == note.notebookID && Set(summary.tags) == Set(note.tags) && summary.isTrashed == note.isTrashed
+    private func contentMetadataMatches(_ summary: RemoteNoteSummary, note: NoteRecord, notebookID: String? = nil) -> Bool {
+        let expected = notebookID ?? note.notebookID
+        // Older clients cached the system recycle notebook as the note's parent.
+        let parentMatches = summary.syncNotebookID == expected
+            || (summary.isTrashed && notebookID == nil && summary.notebookID == expected)
+        return parentMatches && summary.title == note.title && Set(summary.tags) == Set(note.tags) && !summary.isLocked
     }
+
+    private func metadataBeforeTrashMatches(_ summary: RemoteNoteSummary, note: NoteRecord, journal: Journal) -> Bool {
+        contentMetadataMatches(summary, note: note,
+                               notebookID: summary.isTrashed ? journal.restoreSourceNotebookID : journal.restoredNotebookID)
+    }
+
+    private func restoreBeforeWrite(_ journal: inout Journal, current: RemoteNote, note: NoteRecord) async throws -> RemoteNote {
+        guard !note.isTrashed, journal.preWriteRestore?.restoredVersion == nil,
+              current.summary.isTrashed || journal.preWriteRestore != nil else { return current }
+        if journal.preWriteRestore == nil {
+            let base = journal.phase == .prepared ? journal.baseVersion : journal.stageVersion
+            guard current.summary.version == base, !current.summary.isLocked,
+                  let latest = try await repository.note(id: note.id), !latest.isTrashed,
+                  latest.remoteID == current.summary.id else {
+                throw SyncError.remoteChanged(try await snapshot(current))
+            }
+            if note.restoreRequested != true {
+                // v1.2.32 did not store a restore intent. Recover its rejected
+                // body phase only with a matching local trash revision. A newer
+                // active edit can have replaced the operation ID in the queue.
+                guard journal.phase == .body, latest.baseHTML == note.baseHTML,
+                      try await repository.pendingOperations().contains(where: {
+                          $0.noteID == note.id && $0.revision == latest.revision
+                              && $0.state == .uncertain && $0.error?.contains("(1049)") == true
+                      }),
+                      try await repository.revisions(noteID: note.id).contains(where: {
+                          $0.number < note.revision && $0.note.isTrashed
+                              && $0.note.baseHTML == note.baseHTML
+                      }) else { throw SyncError.remoteChanged(try await snapshot(current)) }
+            }
+            journal.preWriteRestore = Journal.PreWriteRestore(summary: current.summary,
+                htmlFingerprint: SourceEnvelope.fingerprint(current.html), attachments: current.attachments)
+            try save(journal)
+        }
+        guard var restore = journal.preWriteRestore else { throw SyncError.trashUncertain }
+        let before = restore.summary
+        func unchangedContent(_ remote: RemoteNote) -> Bool {
+            remote.summary.title == before.title && Set(remote.summary.tags) == Set(before.tags)
+                && !remote.summary.isLocked && SourceEnvelope.fingerprint(remote.html) == restore.htmlFingerprint
+                && Set(remote.attachments) == Set(restore.attachments)
+        }
+
+        let restored: RemoteNote
+        if current.summary.isTrashed {
+            guard current.summary.version == before.version, current.summary.notebookID == before.notebookID,
+                  current.summary.originalNotebookID == before.originalNotebookID, unchangedContent(current) else {
+                throw SyncError.remoteChanged(try await snapshot(current))
+            }
+            guard !restore.awaitingReadback else { throw SyncError.trashUncertain }
+            restore.awaitingReadback = true
+            journal.preWriteRestore = restore
+            try save(journal)
+            do { try await client.setTrashed(noteID: before.id, trashed: false) }
+            catch {
+                if definitelyRejected(error) {
+                    restore.awaitingReadback = false
+                    journal.preWriteRestore = restore
+                    try save(journal)
+                    throw error
+                }
+            }
+            restored = try await read(before.id)
+        } else {
+            restored = current
+        }
+        guard unchangedContent(restored) else { throw SyncError.remoteChanged(try await snapshot(restored)) }
+        guard !restored.summary.isTrashed else { throw SyncError.trashUncertain }
+        if restored.summary.notebookID != before.syncNotebookID {
+            let books = try await client.notebooks()
+            guard !books.contains(where: { $0.id == before.syncNotebookID }),
+                  books.contains(where: { $0.id == restored.summary.notebookID }) else {
+                throw SyncError.remoteChanged(try await snapshot(restored))
+            }
+        }
+        if note.notebookID == before.notebookID || note.notebookID == before.syncNotebookID {
+            journal.restoredNotebookID = restored.summary.notebookID
+        }
+        restore.restoredVersion = restored.summary.version
+        journal.preWriteRestore = restore
+        if journal.phase == .prepared { journal.baseVersion = restored.summary.version }
+        else { journal.stageVersion = restored.summary.version }
+        try save(journal)
+        return restored
+    }
+
+    private func finishTrashChange(_ journal: inout Journal, current: RemoteNote, note: NoteRecord) async throws -> RemoteNote {
+        if journal.trashChange == nil {
+            guard metadataBeforeTrashMatches(current.summary, note: note, journal: journal) else {
+                throw SyncError.remoteChanged(try await snapshot(current))
+            }
+            guard current.summary.isTrashed != note.isTrashed else { return current }
+            journal.trashChange = Journal.TrashChange(version: current.summary.version, parent: current.summary.notebookID,
+                destination: current.summary.syncNotebookID, htmlFingerprint: SourceEnvelope.fingerprint(current.html),
+                attachments: current.attachments)
+            try save(journal)
+        }
+        guard var change = journal.trashChange else { throw SyncError.verificationFailed }
+        func matchesPreflight(_ remote: RemoteNote) -> Bool {
+            remote.summary.version == change.version && remote.summary.notebookID == change.parent
+                && metadataBeforeTrashMatches(remote.summary, note: note, journal: journal) && unchangedContent(remote, since: change)
+        }
+
+        let updated: RemoteNote
+        var requestError: Error?
+        if current.summary.isTrashed == note.isTrashed {
+            updated = current
+        } else {
+            guard !change.confirmed, matchesPreflight(current) else {
+                throw SyncError.remoteChanged(try await snapshot(current))
+            }
+            guard !change.awaitingReadback else { throw SyncError.trashUncertain }
+            change.awaitingReadback = true
+            journal.trashChange = change
+            try save(journal)
+            do { try await client.setTrashed(noteID: current.summary.id, trashed: note.isTrashed) }
+            catch {
+                requestError = error
+                if definitelyRejected(error) {
+                    change.awaitingReadback = false
+                    journal.trashChange = change
+                    try save(journal)
+                }
+            }
+
+            // This API has no version precondition. Verify invariants even if
+            // the request succeeded and read back before resending on recovery.
+            updated = try await read(current.summary.id)
+        }
+
+        guard updated.summary.isTrashed == note.isTrashed else {
+            if matchesPreflight(updated) { throw change.awaitingReadback ? SyncError.trashUncertain : requestError ?? SyncError.verificationFailed }
+            throw SyncError.remoteChanged(try await snapshot(updated))
+        }
+        guard unchangedContent(updated, since: change) else { throw SyncError.remoteChanged(try await snapshot(updated)) }
+        if change.moveBaseVersion != nil, !note.isTrashed,
+           contentMetadataMatches(updated.summary, note: note, notebookID: note.notebookID) { return updated }
+        if !note.isTrashed, updated.summary.notebookID != change.destination {
+            // If the original notebook was deleted, Note Station restores the
+            // note into an existing notebook. Verify both facts before accepting.
+            guard !change.confirmed else { throw SyncError.remoteChanged(try await snapshot(updated)) }
+            let books = try await client.notebooks()
+            guard !books.contains(where: { $0.id == change.destination }),
+                  books.contains(where: { $0.id == updated.summary.notebookID }) else {
+                throw SyncError.remoteChanged(try await snapshot(updated))
+            }
+            change.destination = updated.summary.notebookID
+        }
+        guard contentMetadataMatches(updated.summary, note: note, notebookID: change.destination) else {
+            throw SyncError.remoteChanged(try await snapshot(updated))
+        }
+        if !change.confirmed || journal.trashChange?.destination != change.destination {
+            change.confirmed = true
+            journal.trashChange = change
+            try save(journal)
+        }
+        return updated
+    }
+
+    private func finishMoveAfterRestore(_ journal: inout Journal, current: RemoteNote, note: NoteRecord) async throws -> RemoteNote {
+        if current.summary.notebookID == note.notebookID { return current }
+        guard var change = journal.trashChange, change.confirmed, current.summary.notebookID == change.destination,
+              change.moveBaseVersion == nil || change.moveBaseVersion == current.summary.version else {
+            throw SyncError.remoteChanged(try await snapshot(current))
+        }
+        change.moveBaseVersion = current.summary.version
+        journal.trashChange = change
+        try save(journal)
+        do {
+            _ = try await client.applyWrite(NoteStationWrite(objectID: current.summary.id, baseVersion: current.summary.version,
+                                                              notebookID: note.notebookID))
+        } catch NoteStationError.versionConflict {
+            throw SyncError.remoteChanged(try await fetch(remoteID: current.summary.id))
+        }
+        let updated = try await read(current.summary.id)
+        guard !updated.summary.isTrashed, contentMetadataMatches(updated.summary, note: note),
+              unchangedContent(updated, since: change) else { throw SyncError.remoteChanged(try await snapshot(updated)) }
+        return updated
+    }
+
+    private func unchangedContent(_ remote: RemoteNote, since change: Journal.TrashChange) -> Bool {
+        SourceEnvelope.fingerprint(remote.html) == change.htmlFingerprint
+            && Set(remote.attachments) == Set(change.attachments)
+    }
+
     private func localAssets(_ note: NoteRecord) async throws -> [(NoteAttachment, Data)] {
         var values: [(NoteAttachment, Data)] = []
         for asset in note.attachments { values.append((asset, try await assets.verifiedData(for: asset))) }
@@ -432,12 +703,5 @@ public actor NoteStationSyncTransport: SyncTransport {
         case .api(let code): return [101, 102, 103, 104, 114].contains(code)
         default: return false
         }
-    }
-}
-
-private extension Optional {
-    func asyncMap<T>(_ body: (Wrapped) async throws -> T) async rethrows -> T? {
-        guard let value = self else { return nil }
-        return try await body(value)
     }
 }

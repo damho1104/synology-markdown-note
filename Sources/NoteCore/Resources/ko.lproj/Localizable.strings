@@ -88,6 +88,7 @@
 "The original database is missing from quarantine. Keep the current database and check the %@ folder." = "되돌릴 원본 DB가 격리 폴더에 없습니다. 현재 DB를 유지하고 %@ 폴더를 확인하세요.";
 "The original recovery files are in an invalid location." = "복구 원본의 위치가 올바르지 않습니다.";
 "The previous upload could not be confirmed. Check the server before creating the note again." = "이전 전송의 반영 여부를 확인할 수 없습니다. 재생성 전에 서버를 확인하세요.";
+"The NAS trash change could not be confirmed. Check the note on the NAS." = "NAS 휴지통 상태 변경을 확인할 수 없습니다. NAS에서 메모를 확인하세요.";
 "The server accepted a write request with an older version." = "서버가 오래된 버전의 저장 요청을 성공으로 응답했습니다.";
 "The server does not support a version of this API: %@" = "서버가 지원하는 API 버전이 없습니다: %@";
 "The server note ID is missing." = "서버 노트 ID가 없습니다.";

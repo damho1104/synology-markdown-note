@@ -47,7 +47,8 @@ enum AppLocalization {
 
     static func syncRequiresManualReview(_ message: String?) -> Bool {
         guard let message = syncErrorMessage(message) else { return false }
-        return message == SyncError.uncertain.localizedDescription
+        return message == SyncError.uncertain.localizedDescription || message == SyncError.trashUncertain.localizedDescription
+            || message == SyncError.invalidBlocks.localizedDescription
     }
 
     // Older notes and queued operations store rendered errors. Match only
@@ -58,6 +59,7 @@ enum AppLocalization {
             "Check the references to preserved blocks.",
             "The NAS save could not be confirmed yet. The source was kept while verification continues.",
             "The previous upload could not be confirmed. Check the server before creating the note again.",
+            "The NAS trash change could not be confirmed. Check the note on the NAS.",
             "The note changed on the NAS first. Review both versions.",
             "The official app changed this note. Review both versions.",
             "The math image renderer is unavailable. The source was preserved.",

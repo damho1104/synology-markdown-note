@@ -46,6 +46,7 @@ public struct NoteRecord: Codable, Hashable, Identifiable, Sendable {
     public var attachments: [NoteAttachment]
     public var isFavorite: Bool
     public var isTrashed: Bool
+    public var restoreRequested: Bool?
     public var revision: Int
     public var serverVersion: String?
     public var listedVersion: String?
@@ -100,6 +101,8 @@ public struct NoteSummary: Codable, Hashable, Identifiable, Sendable {
 }
 
 public struct Notebook: Codable, Hashable, Identifiable, Sendable {
+    public static let localOnlyID = "local-only"
+
     public var id: String
     public var name: String
     public var stack: String

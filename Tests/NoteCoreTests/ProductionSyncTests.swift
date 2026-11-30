@@ -5,6 +5,255 @@ import SwiftSoup
 @testable import SynologyNote
 
 @Suite struct ProductionSyncTests {
+    @Test func markdownTrashPublishesBeforeMovingAndReconcilesLostResponse() async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        var note = try await f.repo.save(NoteRecord(title: "Trash round trip", notebookID: "book", markdown: "# Preserve"))
+        await f.coordinator.push()
+        note = try #require(try await f.repo.note(id: note.id))
+        let id = try #require(note.remoteID)
+        note.isTrashed = true
+        note = try await f.repo.save(note)
+
+        // Leave the published source in place after the first trash request is rejected.
+        f.server.rejectNextTrash()
+        await f.coordinator.push()
+        let beforeRecovery = f.server.counts().sets
+        f.server.loseNextDeleteResponse()
+        f.server.failNextReadAfterTrash()
+        await f.coordinator.push()
+        #expect(try await f.repo.syncAttempts().count == 1)
+        let transport = try NoteStationSyncTransport(client: f.client, repository: f.repo, assets: f.assets, directory: f.journal)
+        let restarted = SyncCoordinator(repository: f.repo, attachments: f.assets, transport: transport)
+        await restarted.push()
+        let trash = try await f.client.fetch(noteID: id)
+        #expect(trash.summary.isTrashed && trash.summary.notebookID == "recycle")
+        #expect(f.server.counts().sets == beforeRecovery)
+        #expect(f.server.trashCount() == 2)
+        #expect(try await f.repo.pendingOperations().isEmpty)
+
+        note = try #require(try await f.repo.note(id: note.id))
+        note.isTrashed = false; note.restoreRequested = true
+        _ = try await f.repo.save(note)
+        await f.coordinator.push()
+        let restored = try await f.client.fetch(noteID: id)
+        #expect(!restored.summary.isTrashed && restored.summary.notebookID == "book")
+        #expect(restored.html == trash.html && restored.attachments.count == 1)
+        #expect(try await f.repo.pendingOperations().isEmpty)
+    }
+
+    @Test func ambiguousTrashNeverResendsAfterAnotherDeviceRestoresIt() async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        var note = try await f.repo.save(NoteRecord(title: "Undo from another device", notebookID: "book", markdown: "Body"))
+        await f.coordinator.push()
+        note = try #require(try await f.repo.note(id: note.id))
+        let id = try #require(note.remoteID)
+        note.isTrashed = true
+        note = try await f.repo.save(note)
+        f.server.loseNextDeleteResponse()
+        f.server.failNextReadAfterTrash()
+        await f.coordinator.push()
+        #expect(try await f.repo.syncAttempts().count == 1)
+
+        f.server.restoreExternally(id)
+        await f.coordinator.push()
+        #expect(f.server.trashCount() == 1)
+        #expect(try await f.client.fetch(noteID: id).summary.isTrashed == false)
+        #expect(try await f.repo.pendingOperations().first?.state == .uncertain)
+    }
+
+    @Test func lostPublicationDoesNotTrashAConcurrentAttachment() async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        var note = try await f.repo.save(NoteRecord(title: "External attachment", notebookID: "book", markdown: "Body"))
+        await f.coordinator.push()
+        note = try #require(try await f.repo.note(id: note.id))
+        let id = try #require(note.remoteID)
+        note.isTrashed = true
+        note = try await f.repo.save(note)
+        f.server.loseNextPublicationResponse()
+        await f.coordinator.push()
+        #expect(try await f.repo.syncAttempts().count == 1)
+
+        f.server.addExternalAttachment(to: id)
+        await f.coordinator.push()
+        let remote = try await f.client.fetch(noteID: id)
+        #expect(!remote.summary.isTrashed && remote.attachments.count == 2)
+        #expect(f.server.trashCount() == 0)
+        #expect(try await f.repo.note(id: note.id)?.syncState == .conflict)
+    }
+
+    @Test func restoreAndMoveInOneRevisionUsesExplicitDestination() async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let html = "<p>Restore and move</p>"
+        let receipt = try await f.client.applyWrite(NoteStationWrite(title: "Move", notebookID: "book", html: html))
+        try await f.client.setTrashed(noteID: receipt.objectID, trashed: true)
+        let trashed = try await f.client.fetch(noteID: receipt.objectID)
+        var draft = NoteRecord(title: "Move", notebookID: "other-book", mode: .original)
+        draft.remoteID = receipt.objectID
+        draft.serverVersion = trashed.summary.version
+        draft.baseHTML = html
+        draft.originalHTML = html
+        draft.hasRemoteContent = true; draft.restoreRequested = true
+        draft = try await f.repo.save(draft)
+        await f.coordinator.push()
+
+        let restored = try await f.client.fetch(noteID: receipt.objectID)
+        #expect(!restored.summary.isTrashed && restored.summary.notebookID == "other-book")
+        #expect(restored.html == html)
+        #expect(try await f.repo.note(id: draft.id)?.syncState == .synced)
+    }
+
+    @Test(arguments: [false, true])
+    func legacyBodySavedJournalChecksNASBeforeMovingToTrash(concurrentEdit: Bool) async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let original = "<p>Original</p>", prepared = "<p>Saved in 1.2.32</p>"
+        let receipt = try await f.client.applyWrite(NoteStationWrite(title: "Legacy", notebookID: "book", html: original))
+        var note = NoteRecord(title: "Legacy", notebookID: "book", mode: .original)
+        note.remoteID = receipt.objectID
+        note.serverVersion = receipt.version
+        note.baseHTML = original
+        note.originalHTML = prepared
+        note.hasRemoteContent = true
+        note.isTrashed = true
+        note = try await f.repo.save(note)
+        let operation = try #require(try await f.repo.pendingOperations().first)
+        try await f.repo.beginSync(SyncAttempt(operation: operation, note: note, html: prepared, source: Data()))
+        let body = try await f.client.applyWrite(NoteStationWrite(objectID: receipt.objectID, baseVersion: receipt.version, html: prepared))
+        let journal: [String: Any] = [
+            "phase": "bodySaved", "operationID": operation.id.uuidString, "documentID": note.id.uuidString,
+            "remoteID": receipt.objectID, "baseVersion": receipt.version, "initialHTML": original,
+            "stageName": "legacy.md", "stageSource": "", "bodyVersion": body.version,
+            "preparedHTML": prepared, "bindings": [:], "removed": []
+        ]
+        let path = f.journal.appendingPathComponent(operation.id.uuidString + ".json")
+        try JSONSerialization.data(withJSONObject: journal).write(to: path)
+        if concurrentEdit {
+            _ = try await f.client.applyWrite(NoteStationWrite(objectID: receipt.objectID, baseVersion: body.version, html: original))
+        }
+        let sets = f.server.counts().sets
+        await f.coordinator.push()
+
+        let remote = try await f.client.fetch(noteID: receipt.objectID)
+        #expect(f.server.counts().sets == sets)
+        #expect(f.server.trashCount() == (concurrentEdit ? 0 : 1))
+        #expect(remote.summary.isTrashed == !concurrentEdit)
+        #expect(remote.html == (concurrentEdit ? original : prepared))
+        #expect(try await f.repo.note(id: note.id)?.syncState == (concurrentEdit ? .conflict : .synced))
+    }
+
+    @Test func ordinaryEditDoesNotRestoreANoteTrashedByAnotherDevice() async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let html = "<p>Server original</p>"
+        let receipt = try await f.client.applyWrite(NoteStationWrite(title: "External trash", notebookID: "book", html: html))
+        var note = NoteRecord(title: "External trash", notebookID: "book", mode: .original)
+        note.remoteID = receipt.objectID; note.serverVersion = receipt.version
+        note.baseHTML = html; note.originalHTML = "<p>Local edit</p>"
+        note = try await f.repo.save(note)
+        try await f.client.setTrashed(noteID: receipt.objectID, trashed: true)
+        await f.coordinator.push()
+
+        #expect(f.server.restoreCount() == 0)
+        #expect(try await f.client.fetch(noteID: receipt.objectID).summary.isTrashed)
+        #expect(try await f.repo.note(id: note.id)?.syncState == .conflict)
+    }
+
+    @Test(arguments: [false, true])
+    func restoresLegacyBodyJournalBeforeSendingAnUpdate(lostResponse: Bool) async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let html = "<p>Restore the existing note</p>"
+        let receipt = try await f.client.applyWrite(NoteStationWrite(title: "Restore", notebookID: "book", html: html))
+        try await f.client.setTrashed(noteID: receipt.objectID, trashed: true)
+        let trashed = try await f.client.fetch(noteID: receipt.objectID)
+        var note = NoteRecord(title: "Restore", notebookID: "book", mode: .original)
+        note.remoteID = receipt.objectID; note.serverVersion = trashed.summary.version
+        note.originalHTML = html; note.baseHTML = html; note.hasRemoteContent = true
+        note.isTrashed = true
+        note = try await f.repo.save(note, enqueue: false)
+        note.isTrashed = false
+        note = try await f.repo.save(note)
+        let operation = try #require(try await f.repo.pendingOperations().first)
+        try await f.repo.beginSync(SyncAttempt(operation: operation, note: note, html: html, source: Data()))
+        if lostResponse { note = try await f.repo.save(note) }
+        try await f.repo.fail(noteID: note.id, message: NoteStationError.api(code: 1049).localizedDescription, uncertain: true)
+        let legacy: [String: Any] = [
+            "phase": "body", "operationID": operation.id.uuidString, "documentID": note.id.uuidString,
+            "remoteID": receipt.objectID, "baseVersion": trashed.summary.version, "initialHTML": html,
+            "stageName": "legacy.md", "stageSource": "", "stageVersion": trashed.summary.version,
+            "preparedHTML": html, "bindings": [:], "removed": []
+        ]
+        try JSONSerialization.data(withJSONObject: legacy)
+            .write(to: f.journal.appendingPathComponent(operation.id.uuidString + ".json"))
+
+        if lostResponse { f.server.loseNextRestoreResponseAndReadback() }
+        await f.coordinator.push()
+        if lostResponse {
+            #expect(try await f.repo.syncAttempts().count == 1)
+            await f.coordinator.push()
+        }
+        #expect(f.server.restoreCount() == 1)
+        #expect(f.server.counts().sets == (lostResponse ? 1 : 0))
+        let remote = try await f.client.fetch(noteID: receipt.objectID)
+        #expect(!remote.summary.isTrashed && remote.html == html)
+        #expect(try await f.repo.pendingOperations().isEmpty)
+        #expect(try await f.repo.note(id: note.id)?.syncState == .synced)
+    }
+
+    @Test func restoreUsesTheVerifiedFallbackWhenOriginalNotebookWasRemoved() async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let html = "<p>Keep this body</p>"
+        let receipt = try await f.client.applyWrite(NoteStationWrite(title: "Restore", notebookID: "book", html: html))
+        f.server.trashWithMissingOrigin(receipt.objectID)
+        let trashed = try await f.client.fetch(noteID: receipt.objectID)
+        // A pre-hotfix cache stored the system recycle notebook as the parent.
+        var draft = NoteRecord(title: "Restore", notebookID: trashed.summary.notebookID, mode: .original)
+        draft.remoteID = receipt.objectID
+        draft.serverVersion = trashed.summary.version
+        draft.baseHTML = html
+        draft.originalHTML = html
+        draft.hasRemoteContent = true; draft.restoreRequested = true
+        draft = try await f.repo.save(draft)
+        await f.coordinator.push()
+
+        let restored = try await f.client.fetch(noteID: receipt.objectID)
+        #expect(!restored.summary.isTrashed && restored.summary.notebookID == "default")
+        #expect(restored.html == html)
+        #expect(try await f.repo.note(id: draft.id)?.notebookID == "default")
+        #expect(try await f.repo.pendingOperations().isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func invalidOriginalDraftStaysLocalUntilItsInputChanges(legacyAttempt: Bool) async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        var note = try await f.repo.save(NoteRecord(title: "Local draft", notebookID: "book", mode: .original))
+        if legacyAttempt {
+            let operation = try #require(try await f.repo.pendingOperations().first)
+            try await f.repo.beginSync(SyncAttempt(operation: operation, note: note, html: "", source: Data()))
+            try await f.repo.fail(noteID: note.id, message: "Old failure", uncertain: true)
+        }
+        await f.coordinator.push()
+        await f.coordinator.push(respectRetrySchedule: true)
+        let operation = try #require(try await f.repo.pendingOperations().first)
+        #expect(operation.state == .failed && operation.attempts == (legacyAttempt ? 2 : 1))
+        #expect(operation.nextAttemptAt == .distantFuture)
+        #expect(try await f.repo.syncAttempts().isEmpty)
+        #expect(f.server.counts().creates == 0)
+
+        note.mode = .markdown
+        note.markdown = "Valid input"
+        note = try await f.repo.save(note)
+        await f.coordinator.push(respectRetrySchedule: true)
+        #expect(try await f.repo.note(id: note.id)?.syncState == .synced)
+    }
+
+    @Test func automaticReconciliationHonorsRetryDate() async throws {
+        let f = try await ProductionFixture.make(loseCreate: true); defer { f.close() }
+        _ = try await f.repo.save(NoteRecord(title: "Backoff", notebookID: "book", markdown: "Draft"))
+        await f.coordinator.push()
+        let reads = f.server.readCount()
+        await f.coordinator.push(respectRetrySchedule: true)
+        #expect(f.server.readCount() == reads)
+        #expect(try await f.repo.syncAttempts().count == 1)
+    }
+
     @Test func mermaidCodeNormalizationKeepsExactMarkdownAndDoesNotCreateConflict() async throws {
         let f = try await ProductionFixture.make(); defer { f.close() }
         f.server.normalizeCodeBlocksOnWrite()
@@ -287,9 +536,9 @@ final class ProductionNAS: @unchecked Sendable {
     struct File { var name: String; var ref: String?; var bytes: Data }
     struct Note {
         var id: String; var title: String; var parent: String; var html: String
-        var version = 1; var tags: [String] = []; var recycle = false; var files: [String: File] = [:]
+        var version = 1; var tags: [String] = []; var recycle = false; var oldParent: String?; var files: [String: File] = [:]
         var row: [String: Any] { ["object_id": id, "title": title, "parent_id": parent, "content": html, "ver": "v\(version)", "mtime": 1700000000,
-            "tag": tags, "recycle": recycle, "encrypt": false, "attachment": files.mapValues { file -> [String: Any] in
+            "tag": tags, "recycle": recycle, "old_parent_id": oldParent as Any? ?? NSNull(), "encrypt": false, "attachment": files.mapValues { file -> [String: Any] in
                 var result: [String: Any] = ["name": file.name]; if let ref = file.ref { result["ref"] = ref }; return result
             }] }
     }
@@ -297,8 +546,25 @@ final class ProductionNAS: @unchecked Sendable {
     private let lock = NSLock()
     private var notes: [String: Note] = [:], favorites: Set<String> = []
     private var books = ["book": "NAS"]
+    func trashWithMissingOrigin(_ id: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard var note = notes[id] else { return }
+        books = ["default": "Default"]
+        note.oldParent = note.parent
+        note.parent = "recycle"
+        note.recycle = true
+        notes[id] = note
+    }
     private var creates = 0, sets = 0, fileCounter = 0
     private var normalizeCode = false, damageCode = false, loseDelete = false, keepDelete = false, deletes = 0
+    private var rejectTrash = false, trashRequests = 0
+    private var failReadAfterTrash = false, failRead = false
+    private var loseRestore = false, restoreRequests = 0
+    func loseNextRestoreResponseAndReadback() { lock.lock(); loseRestore = true; lock.unlock() }
+    func restoreCount() -> Int { lock.lock(); defer { lock.unlock() }; return restoreRequests }
+    func trashCount() -> Int { lock.lock(); defer { lock.unlock() }; return trashRequests }
+    func failNextReadAfterTrash() { lock.lock(); failReadAfterTrash = true; lock.unlock() }
+    func rejectNextTrash() { lock.lock(); rejectTrash = true; lock.unlock() }
     private var reads = 0
     private var downloads: [String] = []
     func downloadedNames() -> [String] { lock.lock(); defer { lock.unlock() }; return downloads }
@@ -309,6 +575,20 @@ final class ProductionNAS: @unchecked Sendable {
     func deleteCount() -> Int { lock.lock(); defer { lock.unlock() }; return deletes }
     private var downloadFailures: Set<String> = []
     func failDownloads(for noteID: String) { lock.lock(); downloadFailures.insert(noteID); lock.unlock() }
+    func restoreExternally(_ id: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard var note = notes[id], let parent = note.oldParent else { return }
+        note.parent = parent
+        note.oldParent = nil
+        note.recycle = false
+        notes[id] = note
+    }
+    func addExternalAttachment(to id: String) {
+        lock.lock(); defer { lock.unlock() }
+        notes[id]?.files["external-file"] = File(name: "external.txt", bytes: Data("saved elsewhere".utf8))
+        notes[id]?.version += 1
+    }
+    func loseNextPublicationResponse() { lock.lock(); losePublication = true; lock.unlock() }
     private var losePublication: Bool, loseCreate: Bool, conflictBody: Bool
     init(losePublication: Bool, loseCreate: Bool, conflictBody: Bool) {
         self.losePublication = losePublication; self.loseCreate = loseCreate; self.conflictBody = conflictBody
@@ -357,6 +637,29 @@ final class ProductionNAS: @unchecked Sendable {
             return (Data(#"{"success":true}"#.utf8), false) // Shortcut writes can return success without data
         }
         guard api == "SYNO.NoteStation.Note" else { return error(102) }
+        if method == "delete", let id = string("object_id"), value("recycle") as? Bool == true {
+            trashRequests += 1
+            if rejectTrash { rejectTrash = false; return error(105) }
+            guard var note = notes[id], !note.recycle else { return error(121) }
+            note.oldParent = note.parent
+            note.parent = "recycle"
+            note.recycle = true
+            notes[id] = note
+            if failReadAfterTrash { failReadAfterTrash = false; failRead = true }
+            let lost = loseDelete; loseDelete = false
+            return response([:], lost: lost)
+        }
+        if method == "restore", let id = string("object_id"), var note = notes[id], let parent = note.oldParent {
+            restoreRequests += 1
+            note.parent = books[parent] == nil ? "default" : parent
+            note.oldParent = nil
+            note.recycle = false
+            note.version += 1
+            notes[id] = note
+            let lost = loseRestore
+            if lost { loseRestore = false; failRead = true }
+            return response([:], lost: lost)
+        }
         if method == "delete", let id = string("object_id"), value("recycle") as? Bool == false {
             guard notes[id]?.recycle == true else { return error(121) }
             if keepDelete { keepDelete = false; deletes += 1; return response([:]) }
@@ -365,7 +668,11 @@ final class ProductionNAS: @unchecked Sendable {
             return response([:], lost: lost)
         }
         if method == "list" { return response(["offset":0, "total":notes.count, "notes":notes.values.map(\.row)]) }
-        if method == "get", let id = string("object_id"), let note = notes[id] { reads += 1; return response(note.row) }
+        if method == "get", let id = string("object_id"), let note = notes[id] {
+            reads += 1
+            if failRead { failRead = false; return error(105) }
+            return response(note.row)
+        }
         if method == "download", let id = string("object_id"), let file = string("file_id"), let asset = notes[id]?.files[file] {
             downloads.append(asset.name)
             if downloadFailures.contains(id) { return error(114) }
@@ -378,6 +685,7 @@ final class ProductionNAS: @unchecked Sendable {
                 note = Note(id: "remote-\(creates)", title: string("title") ?? "", parent: string("parent_id") ?? "", html: string("content") ?? "")
             } else {
                 guard let id = string("object_id"), var current = notes[id] else { return error(114) }
+                if current.recycle { return error(1049) }
                 if conflictBody, params["content"] != nil {
                     conflictBody = false; current.version += 1; current.html = "<p>다른 Mac에서 수정</p>"; notes[id] = current
                 }
@@ -397,7 +705,6 @@ final class ProductionNAS: @unchecked Sendable {
                 }
             }
             if let tags = value("tag") as? [String] { note.tags = tags }
-            if let recycle = value("recycle") as? Bool { note.recycle = recycle }
             var publication = false
             for entry in value("attachment") as? [[String: Any]] ?? [] {
                 if entry["action"] as? String == "delete", let id = entry["file_id"] as? String { note.files.removeValue(forKey: id) }

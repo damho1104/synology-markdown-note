@@ -39,9 +39,59 @@ struct LibraryView: View {
     }
 
     var body: some View {
+        workspaceNavigation
+        .sheet(isPresented: $showingCreateStack, onDismiss: { initialStackSelection = [] }) {
+            StackCreationSheet(initialSelection: initialStackSelection)
+        }
+        .sheet(isPresented: $showingGlobalSearch) {
+            GlobalSearchSheet(library: library, onSelect: openGlobalSearchResult,
+                              onClose: { showingGlobalSearch = false })
+        }
+        .onChange(of: library.summaries.map(\.id)) { _, ids in if selection == nil { selection = rows.first?.id } else if let selection, !ids.contains(selection) { self.selection = rows.first?.id } }
+        .onChange(of: Set(library.syncHolds.keys)) { _, ids in
+            guard filter == .syncHold, selection.map(ids.contains) != true else { return }
+            selection = rows.first?.id
+        }
+        .alert(library.errorMessage == nil ? appText("Stack Renamed") : appText("Review Required"),
+               isPresented: alertPresentation) {
+            Button(appText("OK"), action: clearAlert)
+        } message: {
+            Text(library.errorMessage ?? library.stackSuccessMessage ?? "")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openNote), perform: handleOpenNote)
+    }
+
+    private var alertPresentation: Binding<Bool> {
+        Binding(
+            get: { library.errorMessage != nil || library.stackSuccessMessage != nil },
+            set: { isPresented in if !isPresented { clearAlert() } }
+        )
+    }
+
+    private func clearAlert() {
+        library.errorMessage = nil
+        library.stackSuccessMessage = nil
+    }
+
+    private var noteActions: NoteActions {
+        NoteActions(
+            newNote: newNote,
+            save: { Task { if let session { await library.save(session) } } },
+            importNote: { library.importMarkdown() },
+            exportNote: { if let session { library.exportMarkdown(session) } },
+            togglePreview: togglePreview,
+            search: { showingGlobalSearch = true },
+            undo: { session?.undoManager.undo() },
+            redo: { session?.undoManager.redo() },
+            insertNoteLink: { insertNoteLinkRequest += 1 },
+            canInsertNoteLink: session?.note.mode == .markdown && session?.note.isTrashed == false && mode.wrappedValue != .read
+        )
+    }
+
+    private var workspaceLifecycle: some View {
         navigationContent
         .onAppear { expandedStacks = stackExpansion.load() }
-        .focusedSceneValue(\.noteActions, NoteActions(newNote: newNote, save: { Task { if let session { await library.save(session) } } }, importNote: { library.importMarkdown() }, exportNote: { if let session { library.exportMarkdown(session) } }, togglePreview: togglePreview, search: { showingGlobalSearch = true }, undo: { session?.undoManager.undo() }, redo: { session?.undoManager.redo() }, insertNoteLink: { insertNoteLinkRequest += 1 }, canInsertNoteLink: session?.note.mode == .markdown && session?.note.isTrashed == false && mode.wrappedValue != .read))
+        .focusedSceneValue(\.noteActions, noteActions)
         .task {
             if library.summaries.isEmpty { await library.load() }
             if selection == nil { selection = rows.first?.id }
@@ -65,6 +115,10 @@ struct LibraryView: View {
                 session = loaded
             } else { session = nil }
         }
+    }
+
+    private var workspaceNavigation: some View {
+        workspaceLifecycle
         .onChange(of: selection) { previous, _ in
             noteNavigation.observeSelection(currentLocation, previousID: previous)
         }
@@ -95,22 +149,6 @@ struct LibraryView: View {
                 filter = replacements.count == 1 && previousNames.count == names.count ? .stack(replacements[0]) : .all
             }
         }
-        .sheet(isPresented: $showingCreateStack, onDismiss: { initialStackSelection = [] }) {
-            StackCreationSheet(initialSelection: initialStackSelection)
-        }
-        .sheet(isPresented: $showingGlobalSearch) {
-            GlobalSearchSheet(library: library, onSelect: openGlobalSearchResult,
-                              onClose: { showingGlobalSearch = false })
-        }
-        .onChange(of: library.summaries.map(\.id)) { _, ids in if selection == nil { selection = rows.first?.id } else if let selection, !ids.contains(selection) { self.selection = rows.first?.id } }
-        .alert(library.errorMessage == nil ? appText("Stack Renamed") : appText("Review Required"),
-               isPresented: Binding(
-                get: { library.errorMessage != nil || library.stackSuccessMessage != nil },
-                set: { if !$0 { library.errorMessage = nil; library.stackSuccessMessage = nil } }
-               )) {
-            Button(appText("OK")) { library.errorMessage = nil; library.stackSuccessMessage = nil }
-        } message: { Text(library.errorMessage ?? library.stackSuccessMessage ?? "") }
-        .onReceive(NotificationCenter.default.publisher(for: .openNote), perform: handleOpenNote)
     }
 
     private var navigationContent: some View {
@@ -178,10 +216,12 @@ struct LibraryView: View {
 
     private func handleFilterChange(_ newFilter: LibraryFilter) {
         if noteNavigation.current == currentLocation { return }
-        if case .smart = newFilter {
+        switch newFilter {
+        case .smart, .syncHold:
             library.resetAdvancedFilters()
             library.search = ""
             library.searchChanged()
+        default: break
         }
         if newFilter != .graph && !(selection.map { id in rows.contains(where: { $0.id == id }) } ?? false) {
             selection = rows.first?.id
@@ -251,10 +291,20 @@ struct LibraryView: View {
                 .padding(.bottom, 8)
                 Divider()
                 if rows.isEmpty {
-                    ContentUnavailableView(library.search.isEmpty ? appText("No Notes") : appText("No Results"), systemImage: "note.text", description: Text(library.search.isEmpty ? appText("Create a new note to get started.") : appText("Try a different search term.")))
+                    if filter == .syncHold {
+                        if library.syncHolds.isEmpty {
+                            ContentUnavailableView(appText("No Notes on Hold"), systemImage: "checkmark.circle")
+                        } else {
+                            ContentUnavailableView(appText("No Results"), systemImage: "magnifyingglass")
+                        }
+                    } else {
+                        ContentUnavailableView(library.search.isEmpty ? appText("No Notes") : appText("No Results"), systemImage: "note.text", description: Text(library.search.isEmpty ? appText("Create a new note to get started.") : appText("Try a different search term.")))
+                    }
                 } else {
                     List(rows, selection: $selection) { note in
-                        NoteRow(note: note, showsCreatedAt: sortFieldValue == NoteSortField.createdAt.rawValue).tag(note.id)
+                        NoteRow(note: note, showsCreatedAt: sortFieldValue == NoteSortField.createdAt.rawValue,
+                                syncHold: filter == .syncHold ? library.syncHolds[note.id] : nil)
+                            .tag(note.id)
                             .contextMenu {
                                 Button(note.isFavorite ? appText("Remove from Favorites") : appText("Favorites")) { Task { if let target = await library.session(for: note.id, waitForContent: true) { library.toggleFavorite(target) } } }
                                 Button(note.isTrashed ? appText("Restore Note") : appText("Move to Trash")) { Task { if let target = await library.session(for: note.id, waitForContent: true) { library.toggleTrash(target) } } }
@@ -295,7 +345,8 @@ struct LibraryView: View {
             } else {
             HSplitView {
                 Group {
-                    if let session { EditorView(session: session, mode: mode, inspector: $inspector, insertNoteLinkRequest: insertNoteLinkRequest).id(session.id) }
+                    if let session { EditorView(session: session, mode: mode, inspector: $inspector, insertNoteLinkRequest: insertNoteLinkRequest,
+                                                showsSyncResolution: filter == .syncHold).id(session.id) }
                     else { ContentUnavailableView(library.profile.server.isEmpty ? appText("Connect to the NAS") : appText("Select a Note"), systemImage: "externaldrive", description: Text(appText("Notes and attachments sync with the NAS automatically."))) }
                 }.frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
                 if inspector, let session {
@@ -319,6 +370,17 @@ struct LibraryView: View {
                     Label(appText("All Notes"), systemImage: "note.text").tag(LibraryFilter.all)
                     Label(appText("Favorites"), systemImage: "star").tag(LibraryFilter.favorites)
                     Label(appText("Note Graph"), systemImage: "point.3.connected.trianglepath.dotted").tag(LibraryFilter.graph)
+                    HStack {
+                        Label(LibraryFilter.syncHold.title, systemImage: "exclamationmark.triangle")
+                        if !library.syncHolds.isEmpty {
+                            Spacer()
+                            Text(AppLocalization.number(library.syncHolds.count))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                    .tag(LibraryFilter.syncHold)
                 }
                 stackSection
                 if !library.savedSearches.isEmpty {
@@ -479,6 +541,7 @@ struct LibraryView: View {
     private func isAvailable(_ location: NoteNavigationHistory.Location) -> Bool {
         if location.filter == .graph { return true }
         guard let id = location.selection else { return true }
+        if location.filter == .syncHold { return library.syncHolds[id] != nil }
         guard let note = library.summaries.first(where: { $0.id == id }) else { return false }
         return note.isTrashed == (location.filter == .trash)
     }
@@ -584,6 +647,7 @@ private struct NoteRow: View {
     @Environment(\.colorScheme) private var colorScheme
     let note: NoteSummary
     let showsCreatedAt: Bool
+    var syncHold: PendingOperation? = nil
 
     private var markdownBadge: some View {
         Text("MD")
@@ -607,13 +671,16 @@ private struct NoteRow: View {
                 if note.isFavorite { Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow) }
                 Text(note.title.isEmpty ? appText("Untitled") : note.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                 Spacer(minLength: 0)
-                if note.syncState == .conflict { Image(systemName: "arrow.triangle.branch").foregroundStyle(.orange).help(appText("Conflicting Edits Need Review")) }
-                if note.syncState == .failed { Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.secondary).help(appText("Verifying NAS Save")) }
+                if syncHold == nil, note.syncState == .conflict { Image(systemName: "arrow.triangle.branch").foregroundStyle(.orange).help(appText("Conflicting Edits Need Review")) }
+                if syncHold == nil, note.syncState == .failed { Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.secondary).help(appText("Verifying NAS Save")) }
                 if note.mode == .locked { Image(systemName: "lock").foregroundStyle(.secondary) }
                 if note.mode == .markdown { markdownBadge }
             }
             Text(note.excerpt.isEmpty ? (note.mode == .original ? appText("Original Formatted Document") : appText("No Content")) : note.excerpt)
                 .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2)
+            if let syncHold {
+                SyncHoldStatus(operation: syncHold)
+            }
             if showsCreatedAt {
                 if let createdAt = note.createdAt {
                     Text(appText("Added: %@", createdAt.formatted(.dateTime.month().day().hour().minute().locale(AppLocalization.locale))))
@@ -626,6 +693,32 @@ private struct NoteRow: View {
                 Text(note.modifiedAt, format: .dateTime.month().day().hour().minute().locale(AppLocalization.locale)).font(.caption2).foregroundStyle(.tertiary)
             }
         }.padding(.vertical, 8).accessibilityElement(children: .combine)
+    }
+}
+
+private struct SyncHoldStatus: View {
+    let operation: PendingOperation
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Label(title, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            if let reason = AppLocalization.syncErrorMessage(operation.error), !reason.isEmpty {
+                Text(reason).lineLimit(2).help(reason)
+            }
+            if operation.state != .conflict, operation.nextAttemptAt > Date(), operation.nextAttemptAt != .distantFuture {
+                Text(appText("Next check: %@", AppLocalization.date(operation.nextAttemptAt)))
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+
+    private var title: String {
+        switch operation.state {
+        case .conflict: appText("Sync Conflict")
+        case .uncertain: appText("Verification Pending")
+        case .failed, .pending: LibraryFilter.syncHold.title
+        }
     }
 }
 

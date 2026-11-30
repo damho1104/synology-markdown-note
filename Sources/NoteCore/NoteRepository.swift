@@ -280,6 +280,7 @@ public actor NoteRepository {
     }
 
     @discardableResult public func save(_ input: NoteRecord, enqueue: Bool = true) throws -> NoteRecord {
+        let enqueue = enqueue && input.notebookID != Notebook.localOnlyID
         guard try blobs("SELECT CAST(local_id AS BLOB) FROM deleted_notes WHERE local_id=?", strings: [input.id.uuidString]).isEmpty else { throw RepositoryError(message: coreText("Permanently deleted notes cannot be saved again.")) }
         if let id = input.remoteID, try isPermanentlyDeleted(remoteID: id) { throw RepositoryError(message: coreText("Permanently deleted notes cannot be saved again.")) }
         var result = input
@@ -438,6 +439,10 @@ public actor NoteRepository {
         current.remoteID = snapshot.remoteID; current.serverVersion = snapshot.version
         current.listedVersion = snapshot.version
         let sameRevision = current.revision == attempt.note.revision
+        if sameRevision || snapshot.restoredBeforeWrite == true && !current.isTrashed { current.restoreRequested = nil }
+        if let summary = snapshot.summary, snapshot.restoredFromNotebookID == current.notebookID {
+            current.notebookID = summary.notebookID
+        }
         current.baseHTML = snapshot.html
         if sameRevision || current.mode != .original { current.originalHTML = snapshot.html }
         current.hasRemoteContent = true
@@ -514,12 +519,31 @@ public actor NoteRepository {
         }
     }
 
-    public func fail(noteID: UUID, message: String, uncertain: Bool = false) throws {
+    public func keepTrashedDraftLocally(noteID: UUID, operationID: UUID, revision: Int) throws -> NoteRecord? {
+        guard var note = try note(id: noteID), note.revision == revision, note.remoteID == nil,
+              note.isTrashed, note.mode == .original,
+              let operation = try pendingOperations().first(where: { $0.noteID == noteID }),
+              operation.id == operationID, operation.state == .failed, operation.nextAttemptAt == .distantFuture,
+              try !syncAttempts().contains(where: { $0.note.id == noteID }) else { return nil }
+        note.notebookID = Notebook.localOnlyID
+        note.syncState = .local
+        note.lastError = nil
+        try transaction {
+            try write(note)
+            try execute("DELETE FROM operations WHERE note_id=?", values: [.text(noteID.uuidString)])
+        }
+        return note
+    }
+
+    public func fail(noteID: UUID, message: String, uncertain: Bool = false, invalidRevision: Int? = nil) throws {
         guard var operation = try pendingOperations().first(where: { $0.noteID == noteID }), var note = try note(id: noteID) else { return }
+        if let invalidRevision, operation.revision != invalidRevision { return }
         operation.attempts += 1
         operation.state = uncertain ? .uncertain : .failed
         operation.error = message
-        operation.nextAttemptAt = Date().addingTimeInterval(min(3600, pow(2, Double(min(operation.attempts, 10))) * 5) + Double.random(in: 0...3))
+        operation.nextAttemptAt = invalidRevision == nil
+            ? Date().addingTimeInterval(min(3600, pow(2, Double(min(operation.attempts, 10))) * 5) + Double.random(in: 0...3))
+            : .distantFuture
         note.syncState = .failed
         note.lastError = message
         try transaction { try writeOperation(operation); try write(note) }

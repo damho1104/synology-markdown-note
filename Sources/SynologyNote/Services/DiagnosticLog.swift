@@ -217,7 +217,7 @@ final class DiagnosticLog: @unchecked Sendable {
         if let sync = error as? SyncError {
             switch sync {
             case .verificationFailed: return ["error_kind": "readback_verification"]
-            case .uncertain: return ["error_kind": "write_uncertain"]
+            case .uncertain, .trashUncertain: return ["error_kind": "write_uncertain"]
             case .remoteChanged: return ["error_kind": "remote_changed"]
             case .invalidBlocks: return ["error_kind": "invalid_blocks"]
             }

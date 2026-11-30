@@ -371,7 +371,7 @@ extension LibraryStore {
     }
 
     static func record(from summary: RemoteNoteSummary) -> NoteRecord {
-        var note = NoteRecord(title: summary.title, notebookID: summary.notebookID, mode: summary.isLocked ? .locked : .original)
+        var note = NoteRecord(title: summary.title, notebookID: summary.syncNotebookID, mode: summary.isLocked ? .locked : .original)
         note.remoteID = summary.id; note.serverVersion = summary.version; note.listedVersion = summary.version
         note.createdAt = summary.createdAt
         note.modifiedAt = summary.modifiedAt; note.tags = summary.tags

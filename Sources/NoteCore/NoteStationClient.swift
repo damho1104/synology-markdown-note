@@ -14,6 +14,7 @@ public struct RemoteNoteSummary: Codable, Sendable {
     public var id: String
     public var title: String
     public var notebookID: String
+    public var originalNotebookID: String?
     public var version: String
     public var createdAt: Date?
     public var modifiedAt: Date
@@ -21,6 +22,7 @@ public struct RemoteNoteSummary: Codable, Sendable {
     public var isFavorite: Bool
     public var isTrashed: Bool
     public var isLocked: Bool
+    public var syncNotebookID: String { isTrashed ? (originalNotebookID ?? notebookID) : notebookID }
     public init(id: String, title: String, notebookID: String, version: String, modifiedAt: Date, createdAt: Date? = nil,
                 tags: [String] = [], isFavorite: Bool = false, isTrashed: Bool = false, isLocked: Bool = false) {
         self.id = id; self.title = title; self.notebookID = notebookID; self.version = version
@@ -29,7 +31,7 @@ public struct RemoteNoteSummary: Codable, Sendable {
     }
 }
 
-public struct RemoteAttachment: Codable, Sendable {
+public struct RemoteAttachment: Codable, Hashable, Sendable {
     public var id: String
     public var name: String
     public var mimeType: String?
@@ -423,6 +425,17 @@ public actor NoteStationClient {
         guard !books.contains(where: { $0.id == notebookID }) else { throw NoteStationError.invalidResponse }
     }
 
+    /// Note Station v3 moves a note with delete(recycle: true) and restores it separately.
+    func setTrashed(noteID: String, trashed: Bool) async throws {
+        guard capabilities.supportsWrites else { throw NoteStationError.writeContractUnvalidated }
+        try requireIdentifier(noteID, name: "noteID")
+        var params: [String: Any] = ["object_id": noteID]
+        if trashed { params["recycle"] = true }
+        defer { summaries.removeValue(forKey: noteID) }
+        _ = try await request(api: Self.noteAPI, method: trashed ? "delete" : "restore",
+                              cap: 3, minimum: 3, params: params, allowsEmptyData: true)
+    }
+
     /// Official deleteNoteAsync: v3 delete, recycle=false means permanent.
     public func permanentlyDeleteNote(noteID: String, baseVersion: String) async throws {
         guard capabilities.supportsWrites else { throw NoteStationError.writeContractUnvalidated }
@@ -489,7 +502,9 @@ public actor NoteStationClient {
         guard try string(row, "object_id") == noteID else { throw NoteStationError.invalidResponse }
         if try flag(row, "encrypt") == true { throw NoteStationError.lockedNote }
         var fallback = summaries[noteID]
-        if fallback == nil && ["parent_id", "tag", "encrypt", "recycle"].contains(where: { row[$0] == nil }) {
+        let metadataKeys = ["parent_id", "tag", "encrypt", "recycle"]
+        let missingOrigin = try flag(row, "recycle") == true && row["old_parent_id"] == nil
+        if fallback == nil && (metadataKeys.contains { row[$0] == nil } || missingOrigin) {
             fallback = try await notes().first { $0.id == noteID }
         }
         let favorite: Bool
@@ -787,7 +802,6 @@ public actor NoteStationClient {
         if let value = mutation.html { params["content"] = value; params["brief"] = String(value.prefix(180)) }
         if let value = mutation.notebookID { params["parent_id"] = value }
         if let value = mutation.tags { params["tag"] = value }
-        if let value = mutation.recycle { params["recycle"] = value }
         var metadata: [[String: Any]] = deleting.map { ["action": "delete", "file_id": $0] }
         var files: [NoteStationMultipart.File] = []
         for upload in uploads {
@@ -911,12 +925,17 @@ public actor NoteStationClient {
         let createdAt: Date?
         if row["ctime"] == nil || row["ctime"] is NSNull { createdAt = fallback?.createdAt }
         else { createdAt = try date(row, "ctime") }
-        return RemoteNoteSummary(id: try string(row, "object_id"), title: try string(row, "title", allowEmpty: true),
+        var result = RemoteNoteSummary(id: try string(row, "object_id"), title: try string(row, "title", allowEmpty: true),
                                  notebookID: notebook, version: try string(row, "ver"), modifiedAt: try date(row, "mtime"),
                                  createdAt: createdAt,
                                  tags: tags, isFavorite: favorite,
                                  isTrashed: try flag(row, "recycle") ?? fallback?.isTrashed ?? false,
                                  isLocked: try flag(row, "encrypt") ?? fallback?.isLocked ?? false)
+        if result.isTrashed {
+            let origin = row["old_parent_id"] as? String ?? fallback?.originalNotebookID
+            result.originalNotebookID = origin.flatMap { $0.isEmpty ? nil : $0 }
+        }
+        return result
     }
 
     private func validateBaseURL() throws {

@@ -35,7 +35,7 @@ extension LibraryStore {
         uploadTask?.cancel()
         uploadTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(900)) } catch { return }
-            await self?.pushPendingUploads()
+            await self?.pushPendingUploads(respectRetrySchedule: true)
         }
     }
     func startUploadLoop() {
@@ -44,11 +44,11 @@ extension LibraryStore {
         uploadLoop = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(15)) } catch { return }
-                await self?.pushPendingUploads()
+                await self?.pushPendingUploads(respectRetrySchedule: true)
             }
         }
     }
-    func pushPendingUploads() async {
+    func pushPendingUploads(respectRetrySchedule: Bool = false) async {
         guard let coordinator = syncCoordinator, isConnected, !isPushing, !isRefreshing, !isManagingStacks, deletingNotebookIDs.isEmpty, deletingNoteIDs.isEmpty,
               automaticUploadReady else { return }
         let generation = connectionGeneration, account = accountGeneration, repo = repository
@@ -63,8 +63,7 @@ extension LibraryStore {
         await flush()
         guard generation == connectionGeneration, account == accountGeneration else { return }
         do {
-            let queued = try await repo.pendingOperations()
-            if !queued.isEmpty { logEvent(.uploadStarted, fields: ["count": String(queued.count)]) }
+            let queued = Dictionary(uniqueKeysWithValues: try await repo.pendingOperations().map { ($0.id, $0) })
             let notebookMigrationError: NoteStationError?
             do {
                 try await migrateLegacyNotebooks()
@@ -79,7 +78,7 @@ extension LibraryStore {
             for operation in try await repo.pendingOperations() {
                 if let note = try await repo.note(id: operation.noteID), isNASNotebook(note.notebookID) { eligible.insert(note.id) }
             }
-            let batchError = await coordinator.push(noteIDs: eligible) { [weak self] processed, total in
+            let batchError = await coordinator.push(noteIDs: eligible, respectRetrySchedule: respectRetrySchedule) { [weak self] processed, total in
                 await self?.showUploadProgress(processed, total: total, generation: generation)
             }
             if let batchError { throw batchError }
@@ -96,14 +95,18 @@ extension LibraryStore {
             uploadError = nil
             pendingUploadCount = remaining.count
             let pending = remaining.filter { eligible.contains($0.noteID) }
-            if !eligible.isEmpty { logEvent(.uploadCompleted, fields: ["count": String(eligible.count), "pending": String(pending.count)]) }
+            if uploadProgress != nil {
+                logEvent(.uploadCompleted, fields: ["count": String(eligible.count), "pending": String(pending.count)])
+            }
             for operation in pending {
+                let previous = queued[operation.id]
+                guard previous?.state != operation.state || previous?.attempts != operation.attempts else { continue }
                 logEvent(.uploadPending, noteID: operation.noteID, fields: ["state": operation.state.rawValue, "attempts": String(operation.attempts)])
             }
             if case .notebookWriteUncertain(objectID: nil)? = notebookMigrationError {
                 uploadStatus = NoteStationError.notebookWriteUncertain(objectID: nil).localizedDescription
             } else if pending.contains(where: { $0.state == .conflict ||
-                ($0.state == .uncertain && AppLocalization.syncRequiresManualReview($0.error)) }) {
+                (($0.state == .uncertain || $0.state == .failed) && AppLocalization.syncRequiresManualReview($0.error)) }) {
                 uploadStatus = appText("Some Changes Need Review")
             } else if !pending.isEmpty {
                 uploadStatus = pending.contains { $0.state == .uncertain } ? appText("Verifying NAS Save") : appText("Waiting to Upload")
@@ -130,6 +133,7 @@ extension LibraryStore {
 
     private func showUploadProgress(_ processed: Int, total: Int, generation: Int) {
         guard generation == connectionGeneration else { return }
+        if uploadProgress == nil { logEvent(.uploadStarted, fields: ["count": String(total)]) }
         uploadProgress = appText("Uploading %@/%@", AppLocalization.number(processed), AppLocalization.number(total))
     }
 

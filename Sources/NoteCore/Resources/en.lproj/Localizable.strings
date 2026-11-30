@@ -88,6 +88,7 @@
 "The original database is missing from quarantine. Keep the current database and check the %@ folder." = "The original database is missing from quarantine. Keep the current database and check the %@ folder.";
 "The original recovery files are in an invalid location." = "The original recovery files are in an invalid location.";
 "The previous upload could not be confirmed. Check the server before creating the note again." = "The previous upload could not be confirmed. Check the server before creating the note again.";
+"The NAS trash change could not be confirmed. Check the note on the NAS." = "The NAS trash change could not be confirmed. Check the note on the NAS.";
 "The server accepted a write request with an older version." = "The server accepted a write request with an older version.";
 "The server does not support a version of this API: %@" = "The server does not support a version of this API: %@";
 "The server note ID is missing." = "The server note ID is missing.";

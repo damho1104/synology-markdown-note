@@ -8,6 +8,7 @@ public struct SyncRemoteSnapshot: Codable, Sendable {
     public var summary: RemoteNoteSummary?
     public var attachments: [NoteAttachment]?
     public var removedAttachmentIDs: [String]?
+    var restoredFromNotebookID: String?
     public init(remoteID: String, version: String, html: String, source: Data?, summary: RemoteNoteSummary? = nil,
                 attachments: [NoteAttachment]? = nil, removedAttachmentIDs: [String]? = nil) {
         self.remoteID = remoteID; self.version = version; self.html = html; self.source = source
@@ -29,8 +30,8 @@ public struct SyncWritePayload: Sendable {
 }
 public enum SyncReconciliation: Sendable { case applied(SyncRemoteSnapshot), notApplied, unknown }
 
-/// Implementations must enforce the supplied base version atomically on the server.
-/// A transport must not conform for production writes until that contract is verified.
+/// Content writes require an atomic server-side version precondition. Lifecycle
+/// commands without that API require preflight, a journal, and invariant readback.
 public protocol SyncTransport: Sendable {
     func fetch(remoteID: String) async throws -> SyncRemoteSnapshot
     func write(_ payload: SyncWritePayload) async throws -> SyncRemoteSnapshot
@@ -40,13 +41,14 @@ public protocol SyncTransport: Sendable {
 public extension SyncTransport { func finish(operationID: UUID) async {} }
 
 public enum SyncError: LocalizedError {
-    case invalidBlocks, verificationFailed, uncertain
+    case invalidBlocks, verificationFailed, uncertain, trashUncertain
     case remoteChanged(SyncRemoteSnapshot)
     public var errorDescription: String? {
         switch self {
         case .invalidBlocks: return coreText("Check the references to preserved blocks.")
         case .verificationFailed: return coreText("The NAS save could not be confirmed yet. The source was kept while verification continues.")
         case .uncertain: return coreText("The previous upload could not be confirmed. Check the server before creating the note again.")
+        case .trashUncertain: return coreText("The NAS trash change could not be confirmed. Check the note on the NAS.")
         case .remoteChanged: return coreText("The note changed on the NAS first. Review both versions.")
         }
     }
@@ -66,21 +68,29 @@ public actor SyncCoordinator {
         self.reportError = reportError
         self.mathRenderer = mathRenderer
     }
-    @discardableResult public func push(noteIDs: Set<UUID>? = nil, progress: (@Sendable (Int, Int) async -> Void)? = nil) async -> Error? {
+    @discardableResult public func push(noteIDs: Set<UUID>? = nil, respectRetrySchedule: Bool = false, progress: (@Sendable (Int, Int) async -> Void)? = nil) async -> Error? {
         guard !running else { return nil }
         running = true
         defer { running = false }
         do {
             let attempts = try await repository.syncAttempts().filter { noteIDs?.contains($0.note.id) ?? true }
             let initialQueue = try await repository.pendingOperations()
-            var total = Set(attempts.map { $0.note.id }).union(initialQueue.filter {
-                (noteIDs?.contains($0.noteID) ?? true) && Self.isUploadReady($0)
+            let queuedByID = Dictionary(uniqueKeysWithValues: initialQueue.map { ($0.noteID, $0) })
+            let awaitingReconciliation = Set(attempts.map { $0.note.id })
+            let retryDate = Date()
+            let dueAttempts = attempts.filter { attempt in
+                guard let queued = queuedByID[attempt.note.id] else { return true }
+                return queued.state != .conflict && (!respectRetrySchedule || queued.nextAttemptAt <= retryDate)
+            }
+            var total = Set(dueAttempts.map { $0.note.id }).union(initialQueue.filter {
+                (noteIDs?.contains($0.noteID) ?? true) && !awaitingReconciliation.contains($0.noteID) && Self.isUploadReady($0)
             }.map(\.noteID)).count
             var processed = 0
             if total > 0 { await progress?(processed, total) }
             // Persisted attempts may have reached the server. Reconcile them before any retry.
             var followUp: Set<UUID> = []
-            for attempt in attempts {
+            for attempt in dueAttempts {
+                guard !Task.isCancelled else { return nil }
                 do {
                     switch try await transport.reconcile(attempt) {
                     case .applied(let snapshot):
@@ -109,7 +119,7 @@ public actor SyncCoordinator {
                 processed += 1
                 await progress?(processed, total)
             }
-            let unresolved = Set(attempts.map { $0.note.id }).subtracting(followUp)
+            let unresolved = awaitingReconciliation.subtracting(followUp)
             let currentQueue = try await repository.pendingOperations().filter {
                 (noteIDs?.contains($0.noteID) ?? true) && !unresolved.contains($0.noteID) && Self.isUploadReady($0)
             }
@@ -142,7 +152,10 @@ public actor SyncCoordinator {
         var attempted = false
         do {
             guard var note = try await repository.note(id: operation.noteID), note.revision == operation.revision else { return }
-            guard note.mode != .locked, note.mode == .original || MarkdownPipeline.validateBlocks(note.markdown, blocks: note.activeBlocks) else { throw SyncError.invalidBlocks }
+            guard (note.mode == .original && note.remoteID != nil)
+                    || (note.mode == .markdown && MarkdownPipeline.validateBlocks(note.markdown, blocks: note.activeBlocks)) else {
+                throw SyncError.invalidBlocks
+            }
             if note.mode == .markdown { note = try await preparingMathImages(in: note) }
             var verified: [(NoteAttachment, Data)] = []
             for attachment in note.attachments { verified.append((attachment, try await attachments.verifiedData(for: attachment))) }
@@ -171,6 +184,10 @@ public actor SyncCoordinator {
                     await transport.finish(operationID: operation.id)
                 }
             } catch { /* Keep the attempt and transport journal intact. */ }
+        } catch SyncError.invalidBlocks where !attempted {
+            await reportError?(operation.noteID, SyncError.invalidBlocks)
+            try? await repository.fail(noteID: operation.noteID, message: SyncError.invalidBlocks.localizedDescription,
+                                       invalidRevision: operation.revision)
         } catch {
             await reportError?(operation.noteID, error)
             try? await repository.fail(noteID: operation.noteID, message: error.localizedDescription, uncertain: attempted)
@@ -208,7 +225,10 @@ public actor SyncCoordinator {
     private func verify(_ snapshot: SyncRemoteSnapshot, attempt: SyncAttempt) throws {
         guard !snapshot.remoteID.isEmpty, !snapshot.version.isEmpty else { throw SyncError.verificationFailed }
         if let summary = snapshot.summary {
-            guard summary.title == attempt.note.title, summary.notebookID == attempt.note.notebookID,
+            let notebookMatches = summary.syncNotebookID == attempt.note.notebookID
+                || (summary.isTrashed && summary.notebookID == attempt.note.notebookID)
+                || (!summary.isTrashed && snapshot.restoredFromNotebookID == attempt.note.notebookID)
+            guard summary.title == attempt.note.title, notebookMatches,
                   Set(summary.tags) == Set(attempt.note.tags), summary.isTrashed == attempt.note.isTrashed,
                   attempt.note.isTrashed || summary.isFavorite == attempt.note.isFavorite else { throw SyncError.verificationFailed }
         }

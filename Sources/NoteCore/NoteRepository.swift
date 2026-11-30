@@ -438,6 +438,9 @@ public actor NoteRepository {
         current.remoteID = snapshot.remoteID; current.serverVersion = snapshot.version
         current.listedVersion = snapshot.version
         let sameRevision = current.revision == attempt.note.revision
+        if let summary = snapshot.summary, snapshot.restoredFromNotebookID == current.notebookID {
+            current.notebookID = summary.notebookID
+        }
         current.baseHTML = snapshot.html
         if sameRevision || current.mode != .original { current.originalHTML = snapshot.html }
         current.hasRemoteContent = true
@@ -514,12 +517,15 @@ public actor NoteRepository {
         }
     }
 
-    public func fail(noteID: UUID, message: String, uncertain: Bool = false) throws {
+    public func fail(noteID: UUID, message: String, uncertain: Bool = false, invalidRevision: Int? = nil) throws {
         guard var operation = try pendingOperations().first(where: { $0.noteID == noteID }), var note = try note(id: noteID) else { return }
+        if let invalidRevision, operation.revision != invalidRevision { return }
         operation.attempts += 1
         operation.state = uncertain ? .uncertain : .failed
         operation.error = message
-        operation.nextAttemptAt = Date().addingTimeInterval(min(3600, pow(2, Double(min(operation.attempts, 10))) * 5) + Double.random(in: 0...3))
+        operation.nextAttemptAt = invalidRevision == nil
+            ? Date().addingTimeInterval(min(3600, pow(2, Double(min(operation.attempts, 10))) * 5) + Double.random(in: 0...3))
+            : .distantFuture
         note.syncState = .failed
         note.lastError = message
         try transaction { try writeOperation(operation); try write(note) }

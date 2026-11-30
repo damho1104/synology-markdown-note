@@ -39,9 +39,59 @@ struct LibraryView: View {
     }
 
     var body: some View {
+        workspaceNavigation
+        .sheet(isPresented: $showingCreateStack, onDismiss: { initialStackSelection = [] }) {
+            StackCreationSheet(initialSelection: initialStackSelection)
+        }
+        .sheet(isPresented: $showingGlobalSearch) {
+            GlobalSearchSheet(library: library, onSelect: openGlobalSearchResult,
+                              onClose: { showingGlobalSearch = false })
+        }
+        .onChange(of: library.summaries.map(\.id)) { _, ids in if selection == nil { selection = rows.first?.id } else if let selection, !ids.contains(selection) { self.selection = rows.first?.id } }
+        .onChange(of: Set(library.syncHolds.keys)) { _, ids in
+            guard filter == .syncHold, selection.map(ids.contains) != true else { return }
+            selection = rows.first?.id
+        }
+        .alert(library.errorMessage == nil ? appText("Stack Renamed") : appText("Review Required"),
+               isPresented: alertPresentation) {
+            Button(appText("OK"), action: clearAlert)
+        } message: {
+            Text(library.errorMessage ?? library.stackSuccessMessage ?? "")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openNote), perform: handleOpenNote)
+    }
+
+    private var alertPresentation: Binding<Bool> {
+        Binding(
+            get: { library.errorMessage != nil || library.stackSuccessMessage != nil },
+            set: { isPresented in if !isPresented { clearAlert() } }
+        )
+    }
+
+    private func clearAlert() {
+        library.errorMessage = nil
+        library.stackSuccessMessage = nil
+    }
+
+    private var noteActions: NoteActions {
+        NoteActions(
+            newNote: newNote,
+            save: { Task { if let session { await library.save(session) } } },
+            importNote: { library.importMarkdown() },
+            exportNote: { if let session { library.exportMarkdown(session) } },
+            togglePreview: togglePreview,
+            search: { showingGlobalSearch = true },
+            undo: { session?.undoManager.undo() },
+            redo: { session?.undoManager.redo() },
+            insertNoteLink: { insertNoteLinkRequest += 1 },
+            canInsertNoteLink: session?.note.mode == .markdown && session?.note.isTrashed == false && mode.wrappedValue != .read
+        )
+    }
+
+    private var workspaceLifecycle: some View {
         navigationContent
         .onAppear { expandedStacks = stackExpansion.load() }
-        .focusedSceneValue(\.noteActions, NoteActions(newNote: newNote, save: { Task { if let session { await library.save(session) } } }, importNote: { library.importMarkdown() }, exportNote: { if let session { library.exportMarkdown(session) } }, togglePreview: togglePreview, search: { showingGlobalSearch = true }, undo: { session?.undoManager.undo() }, redo: { session?.undoManager.redo() }, insertNoteLink: { insertNoteLinkRequest += 1 }, canInsertNoteLink: session?.note.mode == .markdown && session?.note.isTrashed == false && mode.wrappedValue != .read))
+        .focusedSceneValue(\.noteActions, noteActions)
         .task {
             if library.summaries.isEmpty { await library.load() }
             if selection == nil { selection = rows.first?.id }
@@ -65,6 +115,10 @@ struct LibraryView: View {
                 session = loaded
             } else { session = nil }
         }
+    }
+
+    private var workspaceNavigation: some View {
+        workspaceLifecycle
         .onChange(of: selection) { previous, _ in
             noteNavigation.observeSelection(currentLocation, previousID: previous)
         }
@@ -95,26 +149,6 @@ struct LibraryView: View {
                 filter = replacements.count == 1 && previousNames.count == names.count ? .stack(replacements[0]) : .all
             }
         }
-        .sheet(isPresented: $showingCreateStack, onDismiss: { initialStackSelection = [] }) {
-            StackCreationSheet(initialSelection: initialStackSelection)
-        }
-        .sheet(isPresented: $showingGlobalSearch) {
-            GlobalSearchSheet(library: library, onSelect: openGlobalSearchResult,
-                              onClose: { showingGlobalSearch = false })
-        }
-        .onChange(of: library.summaries.map(\.id)) { _, ids in if selection == nil { selection = rows.first?.id } else if let selection, !ids.contains(selection) { self.selection = rows.first?.id } }
-        .onChange(of: Set(library.syncHolds.keys)) { _, ids in
-            guard filter == .syncHold, selection.map(ids.contains) != true else { return }
-            selection = rows.first?.id
-        }
-        .alert(library.errorMessage == nil ? appText("Stack Renamed") : appText("Review Required"),
-               isPresented: Binding(
-                get: { library.errorMessage != nil || library.stackSuccessMessage != nil },
-                set: { if !$0 { library.errorMessage = nil; library.stackSuccessMessage = nil } }
-               )) {
-            Button(appText("OK")) { library.errorMessage = nil; library.stackSuccessMessage = nil }
-        } message: { Text(library.errorMessage ?? library.stackSuccessMessage ?? "") }
-        .onReceive(NotificationCenter.default.publisher(for: .openNote), perform: handleOpenNote)
     }
 
     private var navigationContent: some View {

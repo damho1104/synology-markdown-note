@@ -9,6 +9,7 @@ public struct SyncRemoteSnapshot: Codable, Sendable {
     public var attachments: [NoteAttachment]?
     public var removedAttachmentIDs: [String]?
     var restoredFromNotebookID: String?
+    var restoredBeforeWrite: Bool?
     public init(remoteID: String, version: String, html: String, source: Data?, summary: RemoteNoteSummary? = nil,
                 attachments: [NoteAttachment]? = nil, removedAttachmentIDs: [String]? = nil) {
         self.remoteID = remoteID; self.version = version; self.html = html; self.source = source
@@ -83,7 +84,7 @@ public actor SyncCoordinator {
                 return queued.state != .conflict && (!respectRetrySchedule || queued.nextAttemptAt <= retryDate)
             }
             var total = Set(dueAttempts.map { $0.note.id }).union(initialQueue.filter {
-                (noteIDs?.contains($0.noteID) ?? true) && !awaitingReconciliation.contains($0.noteID) && Self.isUploadReady($0)
+                (noteIDs?.contains($0.noteID) ?? true) && !awaitingReconciliation.contains($0.noteID) && Self.isUploadReady($0, respectRetrySchedule: respectRetrySchedule)
             }.map(\.noteID)).count
             var processed = 0
             if total > 0 { await progress?(processed, total) }
@@ -121,7 +122,7 @@ public actor SyncCoordinator {
             }
             let unresolved = awaitingReconciliation.subtracting(followUp)
             let currentQueue = try await repository.pendingOperations().filter {
-                (noteIDs?.contains($0.noteID) ?? true) && !unresolved.contains($0.noteID) && Self.isUploadReady($0)
+                (noteIDs?.contains($0.noteID) ?? true) && !unresolved.contains($0.noteID) && Self.isUploadReady($0, respectRetrySchedule: respectRetrySchedule)
             }
             let completedDuringReconciliation = followUp.subtracting(currentQueue.map(\.noteID)).count
             let actualTotal = processed + completedDuringReconciliation + currentQueue.count
@@ -143,9 +144,9 @@ public actor SyncCoordinator {
         return nil
     }
 
-    private static func isUploadReady(_ operation: PendingOperation) -> Bool {
-        operation.state != .conflict && operation.state != .uncertain
-            && (operation.state == .pending || operation.nextAttemptAt <= Date())
+    private static func isUploadReady(_ operation: PendingOperation, respectRetrySchedule: Bool) -> Bool {
+        operation.state != .conflict && operation.state != .uncertain && operation.nextAttemptAt != .distantFuture
+            && (operation.state == .pending || !respectRetrySchedule || operation.nextAttemptAt <= Date())
     }
 
     private func process(_ operation: PendingOperation) async {

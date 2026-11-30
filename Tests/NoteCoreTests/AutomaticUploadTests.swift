@@ -5,6 +5,126 @@ import Testing
 @testable import SynologyNote
 
 @Suite @MainActor struct AutomaticUploadTests {
+    @Test func syncHoldShowsOnlyProblemNotesAndKeepsTrashAccessible() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try LibraryStore(root: root, profile: ConnectionProfile())
+        let repo = store.repository
+        let note = try await repo.save(NoteRecord(title: "Ordinary pending", notebookID: "book"))
+        let draft = try await repo.save(NoteRecord(title: "Local draft", notebookID: "book", mode: .original))
+        try await repo.fail(noteID: draft.id, message: SyncError.invalidBlocks.localizedDescription, invalidRevision: draft.revision)
+        let uncertain = try await repo.save(NoteRecord(title: "Readback", notebookID: "book"))
+        try await repo.fail(noteID: uncertain.id, message: SyncError.verificationFailed.localizedDescription, uncertain: true)
+        var trash = NoteRecord(title: "Trash conflict", notebookID: "book")
+        trash.isTrashed = true
+        trash = try await repo.save(trash)
+        try await repo.recordConflict(noteID: trash.id, snapshot: SyncRemoteSnapshot(
+            remoteID: "remote-trash", version: "v2", html: "<p>Server</p>", source: nil))
+        try await store.reload()
+
+        #expect(Set(store.filtered(.syncHold).map(\.id)) == [draft.id, uncertain.id, trash.id])
+        #expect(store.syncHolds.count == 3)
+        #expect(store.syncHolds[note.id] == nil)
+        #expect(store.syncHolds[uncertain.id]?.state == .uncertain)
+        #expect(await store.session(for: trash.id)?.note.isTrashed == true)
+
+        try await repo.acknowledge(noteID: uncertain.id, revision: uncertain.revision, serverVersion: "v2")
+        try await store.reload()
+        #expect(Set(store.filtered(.syncHold).map(\.id)) == [draft.id, trash.id])
+    }
+
+    @Test func retryHeldUploadOnlySendsTheSelectedNote() async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let store = try makeStore(f)
+        defer { store.uploadLoop?.cancel(); store.uploadTask?.cancel(); store.offlineTask?.cancel() }
+        let first = try await store.repository.save(NoteRecord(title: "Retry", notebookID: "book", markdown: "First"))
+        let second = try await store.repository.save(NoteRecord(title: "Keep pending", notebookID: "book", markdown: "Second"))
+        for note in [first, second] {
+            try await store.repository.fail(noteID: note.id, message: "Transient failure")
+        }
+        try await store.reload()
+        await store.retryHeldUpload(noteID: first.id)
+
+        #expect(f.server.counts().creates == 1)
+        #expect(try await store.repository.note(id: first.id)?.syncState == .synced)
+        #expect(store.syncHolds[first.id] == nil)
+        #expect(store.syncHolds[second.id]?.state == .failed)
+        #expect(store.syncHolds[second.id]?.attempts == 1)
+    }
+
+    @Test func keepTrashedDraftLocallyClearsItsQueueAndPreservesTheNote() async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let store = try makeStore(f)
+        defer { store.uploadLoop?.cancel(); store.uploadTask?.cancel(); store.offlineTask?.cancel() }
+        let html = "<p>Only on this Mac</p>"
+        var draft = NoteRecord(title: "Trashed draft", notebookID: "book", mode: .original)
+        draft.originalHTML = html; draft.isTrashed = true
+        draft = try await store.repository.save(draft)
+        try await store.repository.fail(noteID: draft.id, message: SyncError.invalidBlocks.localizedDescription, invalidRevision: draft.revision)
+        try await store.reload()
+        let session = try #require(await store.session(for: draft.id))
+        #expect(store.canKeepTrashedDraftLocally(session))
+        await store.keepTrashedDraftLocally(session)
+        await store.pushPendingUploads()
+        await store.pushPendingUploads()
+
+        let saved = try #require(try await store.repository.note(id: draft.id))
+        #expect(saved.isTrashed && saved.originalHTML == html && saved.syncState == .local)
+        #expect(saved.notebookID == Notebook.localOnlyID)
+        #expect(store.filtered(.trash).map(\.id) == [draft.id])
+        #expect(store.syncHolds[draft.id] == nil)
+        #expect(try await store.repository.pendingOperations().isEmpty)
+        #expect(try await f.client.notebooks().map(\.id) == ["book"])
+        #expect(f.server.counts().creates == 0)
+    }
+
+    @Test func convertHeldDraftPreservesOriginalRevisionAndQueuesMarkdown() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try LibraryStore(root: root, profile: ConnectionProfile(server: "https://test.invalid", username: "test"))
+        let html = "<p>Preserve the original draft</p>"
+        var draft = NoteRecord(title: "Draft", notebookID: "book", mode: .original)
+        draft.originalHTML = html
+        draft = try await store.repository.save(draft)
+        try await store.repository.fail(noteID: draft.id, message: SyncError.invalidBlocks.localizedDescription, invalidRevision: draft.revision)
+        try await store.reload()
+        let session = try #require(await store.session(for: draft.id))
+        #expect(store.canConvertHeldDraft(session))
+        await store.convertHeldDraft(session)
+
+        let saved = try #require(try await store.repository.note(id: draft.id))
+        #expect(saved.mode == .markdown && saved.markdown.contains("Preserve the original draft"))
+        #expect(try await store.repository.pendingOperations().first?.state == .pending)
+        #expect(try await store.repository.revisions(noteID: draft.id).contains { $0.note.mode == .original && $0.note.originalHTML == html })
+    }
+
+    @Test func useServerConflictKeepsVerifiedTrashAndTagsWithoutWritingNAS() async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let store = try makeStore(f)
+        defer { store.uploadLoop?.cancel(); store.uploadTask?.cancel(); store.offlineTask?.cancel() }
+        let html = "<p>Same body</p>"
+        let receipt = try await f.client.applyWrite(NoteStationWrite(title: "Verify tags", notebookID: "book", html: html))
+        try await f.client.setTrashed(noteID: receipt.objectID, trashed: true)
+        let remote = try await f.client.fetch(noteID: receipt.objectID)
+        var note = NoteRecord(title: remote.summary.title, notebookID: "book", mode: .original)
+        note.remoteID = receipt.objectID; note.serverVersion = receipt.version
+        note.originalHTML = html; note.baseHTML = html; note.hasRemoteContent = true
+        note.tags = ["Local tag"]
+        note = try await store.repository.save(note)
+        try await store.repository.recordConflict(noteID: note.id,
+            snapshot: SyncRemoteSnapshot(remoteID: receipt.objectID, version: remote.summary.version, html: html, source: nil))
+        try await store.reload()
+        let session = try #require(await store.session(for: note.id))
+        let writes = f.server.counts().sets
+
+        #expect(await store.useServerConflict(session))
+        #expect(f.server.counts().sets == writes)
+        let saved = try #require(try await store.repository.note(id: note.id))
+        #expect(saved.tags.isEmpty && saved.isTrashed && saved.notebookID == "book")
+        #expect(store.syncHolds[note.id] == nil)
+        #expect(try await store.repository.revisions(noteID: note.id).contains { $0.note.tags == ["Local tag"] })
+    }
+
     @Test func lateUploadRefreshCannotReplaceNewerSavedEditorRevision() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

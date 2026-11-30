@@ -32,7 +32,7 @@ import SwiftSoup
         #expect(try await f.repo.pendingOperations().isEmpty)
 
         note = try #require(try await f.repo.note(id: note.id))
-        note.isTrashed = false
+        note.isTrashed = false; note.restoreRequested = true
         _ = try await f.repo.save(note)
         await f.coordinator.push()
         let restored = try await f.client.fetch(noteID: id)
@@ -92,7 +92,7 @@ import SwiftSoup
         draft.serverVersion = trashed.summary.version
         draft.baseHTML = html
         draft.originalHTML = html
-        draft.hasRemoteContent = true
+        draft.hasRemoteContent = true; draft.restoreRequested = true
         draft = try await f.repo.save(draft)
         await f.coordinator.push()
 
@@ -140,6 +140,63 @@ import SwiftSoup
         #expect(try await f.repo.note(id: note.id)?.syncState == (concurrentEdit ? .conflict : .synced))
     }
 
+    @Test func ordinaryEditDoesNotRestoreANoteTrashedByAnotherDevice() async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let html = "<p>Server original</p>"
+        let receipt = try await f.client.applyWrite(NoteStationWrite(title: "External trash", notebookID: "book", html: html))
+        var note = NoteRecord(title: "External trash", notebookID: "book", mode: .original)
+        note.remoteID = receipt.objectID; note.serverVersion = receipt.version
+        note.baseHTML = html; note.originalHTML = "<p>Local edit</p>"
+        note = try await f.repo.save(note)
+        try await f.client.setTrashed(noteID: receipt.objectID, trashed: true)
+        await f.coordinator.push()
+
+        #expect(f.server.restoreCount() == 0)
+        #expect(try await f.client.fetch(noteID: receipt.objectID).summary.isTrashed)
+        #expect(try await f.repo.note(id: note.id)?.syncState == .conflict)
+    }
+
+    @Test(arguments: [false, true])
+    func restoresLegacyBodyJournalBeforeSendingAnUpdate(lostResponse: Bool) async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let html = "<p>Restore the existing note</p>"
+        let receipt = try await f.client.applyWrite(NoteStationWrite(title: "Restore", notebookID: "book", html: html))
+        try await f.client.setTrashed(noteID: receipt.objectID, trashed: true)
+        let trashed = try await f.client.fetch(noteID: receipt.objectID)
+        var note = NoteRecord(title: "Restore", notebookID: "book", mode: .original)
+        note.remoteID = receipt.objectID; note.serverVersion = trashed.summary.version
+        note.originalHTML = html; note.baseHTML = html; note.hasRemoteContent = true
+        note.isTrashed = true
+        note = try await f.repo.save(note, enqueue: false)
+        note.isTrashed = false
+        note = try await f.repo.save(note)
+        let operation = try #require(try await f.repo.pendingOperations().first)
+        try await f.repo.beginSync(SyncAttempt(operation: operation, note: note, html: html, source: Data()))
+        if lostResponse { note = try await f.repo.save(note) }
+        try await f.repo.fail(noteID: note.id, message: NoteStationError.api(code: 1049).localizedDescription, uncertain: true)
+        let legacy: [String: Any] = [
+            "phase": "body", "operationID": operation.id.uuidString, "documentID": note.id.uuidString,
+            "remoteID": receipt.objectID, "baseVersion": trashed.summary.version, "initialHTML": html,
+            "stageName": "legacy.md", "stageSource": "", "stageVersion": trashed.summary.version,
+            "preparedHTML": html, "bindings": [:], "removed": []
+        ]
+        try JSONSerialization.data(withJSONObject: legacy)
+            .write(to: f.journal.appendingPathComponent(operation.id.uuidString + ".json"))
+
+        if lostResponse { f.server.loseNextRestoreResponseAndReadback() }
+        await f.coordinator.push()
+        if lostResponse {
+            #expect(try await f.repo.syncAttempts().count == 1)
+            await f.coordinator.push()
+        }
+        #expect(f.server.restoreCount() == 1)
+        #expect(f.server.counts().sets == (lostResponse ? 1 : 0))
+        let remote = try await f.client.fetch(noteID: receipt.objectID)
+        #expect(!remote.summary.isTrashed && remote.html == html)
+        #expect(try await f.repo.pendingOperations().isEmpty)
+        #expect(try await f.repo.note(id: note.id)?.syncState == .synced)
+    }
+
     @Test func restoreUsesTheVerifiedFallbackWhenOriginalNotebookWasRemoved() async throws {
         let f = try await ProductionFixture.make(); defer { f.close() }
         let html = "<p>Keep this body</p>"
@@ -152,7 +209,7 @@ import SwiftSoup
         draft.serverVersion = trashed.summary.version
         draft.baseHTML = html
         draft.originalHTML = html
-        draft.hasRemoteContent = true
+        draft.hasRemoteContent = true; draft.restoreRequested = true
         draft = try await f.repo.save(draft)
         await f.coordinator.push()
 
@@ -502,6 +559,9 @@ final class ProductionNAS: @unchecked Sendable {
     private var normalizeCode = false, damageCode = false, loseDelete = false, keepDelete = false, deletes = 0
     private var rejectTrash = false, trashRequests = 0
     private var failReadAfterTrash = false, failRead = false
+    private var loseRestore = false, restoreRequests = 0
+    func loseNextRestoreResponseAndReadback() { lock.lock(); loseRestore = true; lock.unlock() }
+    func restoreCount() -> Int { lock.lock(); defer { lock.unlock() }; return restoreRequests }
     func trashCount() -> Int { lock.lock(); defer { lock.unlock() }; return trashRequests }
     func failNextReadAfterTrash() { lock.lock(); failReadAfterTrash = true; lock.unlock() }
     func rejectNextTrash() { lock.lock(); rejectTrash = true; lock.unlock() }
@@ -590,11 +650,15 @@ final class ProductionNAS: @unchecked Sendable {
             return response([:], lost: lost)
         }
         if method == "restore", let id = string("object_id"), var note = notes[id], let parent = note.oldParent {
+            restoreRequests += 1
             note.parent = books[parent] == nil ? "default" : parent
             note.oldParent = nil
             note.recycle = false
+            note.version += 1
             notes[id] = note
-            return response([:])
+            let lost = loseRestore
+            if lost { loseRestore = false; failRead = true }
+            return response([:], lost: lost)
         }
         if method == "delete", let id = string("object_id"), value("recycle") as? Bool == false {
             guard notes[id]?.recycle == true else { return error(121) }
@@ -621,6 +685,7 @@ final class ProductionNAS: @unchecked Sendable {
                 note = Note(id: "remote-\(creates)", title: string("title") ?? "", parent: string("parent_id") ?? "", html: string("content") ?? "")
             } else {
                 guard let id = string("object_id"), var current = notes[id] else { return error(114) }
+                if current.recycle { return error(1049) }
                 if conflictBody, params["content"] != nil {
                     conflictBody = false; current.version += 1; current.html = "<p>다른 Mac에서 수정</p>"; notes[id] = current
                 }

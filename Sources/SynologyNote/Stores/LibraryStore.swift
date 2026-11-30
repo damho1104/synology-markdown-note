@@ -41,6 +41,7 @@ final class LibraryStore {
     var isManagingStacks = false
     var deletingNoteIDs: Set<UUID> = []
     var pendingUploadCount = 0
+    var syncHolds: [UUID: PendingOperation] = [:]
     var uploadProgress: String?
     var uploadError: String?
     var uploadStatus = appText("Automatic Sync After NAS Connection")
@@ -151,7 +152,7 @@ final class LibraryStore {
         let changeVersion = localChangeVersion
         let rows = try await repo.listNotes()
         let books = try await repo.notebooks()
-        let pendingCount = try await repo.pendingOperations().count
+        let pending = try await repo.pendingOperations()
         let searches = try await repo.savedSearches()
         let graph = try await repo.noteGraph(summaries: rows)
         var matches: [UUID: Set<UUID>] = [:]
@@ -159,7 +160,12 @@ final class LibraryStore {
             matches[search.id] = try await repo.searchNoteIDs(search.query)
         }
         guard generation == accountGeneration, changeVersion == localChangeVersion, !Task.isCancelled else { return }
-        pendingUploadCount = pendingCount
+        pendingUploadCount = pending.count
+        let noteIDs = Set(rows.map(\.id))
+        syncHolds = Dictionary(uniqueKeysWithValues: pending.compactMap { operation in
+            guard operation.state != .pending, noteIDs.contains(operation.noteID) else { return nil }
+            return (operation.noteID, operation)
+        })
         summaries = rows; notebooks = books; savedSearches = searches; savedSearchMatches = matches; noteGraph = graph
         // HTML body downloads can update the index without changing a summary.
         searchIndexRevision &+= 1
@@ -172,6 +178,7 @@ final class LibraryStore {
         localChangeVersion += 1
         summaries.removeAll { $0.id == note.id }
         summaries.insert(note.summary, at: 0)
+        if note.syncState != .failed && note.syncState != .conflict { syncHolds.removeValue(forKey: note.id) }
         noteGraph.nodes.removeAll { $0.id == note.id }
         if !note.isTrashed {
             noteGraph.nodes.append(NoteGraphNode(id: note.id, title: note.title, notebookID: note.notebookID, tags: note.tags))
@@ -253,6 +260,7 @@ final class LibraryStore {
                 } else { included = false }
             case .trash: included = note.isTrashed
             case .graph: included = !note.isTrashed
+            case .syncHold: included = syncHolds[note.id] != nil
             }
             return included && matches(note, title: advancedTitle, tag: advancedTag, notebookID: advancedNotebookID, after: advancedAfter, before: advancedBefore)
                 && (search.isEmpty || fullTextMatches.contains(note.id) || note.title.localizedCaseInsensitiveContains(search) || note.tags.contains(where: { $0.localizedCaseInsensitiveContains(search) }))
@@ -347,7 +355,8 @@ final class LibraryStore {
                     note.title = previous.title; note.markdown = previous.markdown; note.blocks = previous.blocks
                     note.mode = previous.mode; note.attachments = previous.attachments; note.tags = previous.tags
                     note.originalHTML = previous.originalHTML
-                    note.notebookID = previous.notebookID; note.isFavorite = previous.isFavorite; note.isTrashed = previous.isTrashed
+                    note.notebookID = previous.notebookID; note.isFavorite = previous.isFavorite
+                    note.isTrashed = previous.isTrashed; note.restoreRequested = previous.restoreRequested
                 }
             }
         }
@@ -389,31 +398,99 @@ final class LibraryStore {
         }
     }
 
-    func convert(_ session: EditorSession) async {
+    func canKeepTrashedDraftLocally(_ session: EditorSession) -> Bool {
+        guard let hold = syncHolds[session.id], hold.state == .failed, hold.nextAttemptAt == .distantFuture else { return false }
+        return session.note.isTrashed && session.note.remoteID == nil && session.note.mode == .original
+    }
+
+    func keepTrashedDraftLocally(_ session: EditorSession) async {
+        guard canKeepTrashedDraftLocally(session), let hold = syncHolds[session.id], !isPushing,
+              session.savedGeneration == session.editGeneration, !session.isSaving else { return }
+        let generation = accountGeneration, edits = session.editGeneration
+        do {
+            guard let saved = try await repository.keepTrashedDraftLocally(noteID: session.id, operationID: hold.id,
+                                                                           revision: session.note.revision),
+                  generation == accountGeneration, sessions[session.id] === session else { return }
+            if session.editGeneration == edits { session.note = saved }
+            else { session.note.notebookID = saved.notebookID }
+            applyLocalNote(saved)
+            try await reload()
+        } catch { if generation == accountGeneration { errorMessage = error.localizedDescription } }
+    }
+
+    func canConvertHeldDraft(_ session: EditorSession) -> Bool {
+        guard let hold = syncHolds[session.id], hold.state == .failed, hold.nextAttemptAt == .distantFuture else { return false }
+        let note = session.note
+        return note.remoteID == nil && note.mode == .original && !note.isTrashed && isNASNotebook(note.notebookID)
+    }
+
+    func convertHeldDraft(_ session: EditorSession) async {
+        guard canConvertHeldDraft(session) else { return }
+        await convert(session, enqueue: true)
+    }
+
+    func convert(_ session: EditorSession, enqueue: Bool = false) async {
         let html = session.note.originalHTML
+        let generation = session.editGeneration
         let converted = await Task.detached(priority: .userInitiated) { MarkdownPipeline.importHTML(html) }.value
+        guard session.workspaceGeneration == accountGeneration, sessions[session.id] === session,
+              session.editGeneration == generation, !enqueue || canConvertHeldDraft(session) else { return }
         guard converted.safeToEdit else { errorMessage = appText("Some formatting cannot be separated safely. View or export the original instead."); return }
         session.note.markdown = converted.markdown; session.note.blocks = converted.blocks; session.note.mode = .markdown
         session.editGeneration += 1
-        await save(session, enqueue: false)
+        await save(session, enqueue: enqueue)
     }
 
     func toggleFavorite(_ session: EditorSession) { edit(session) { $0.isFavorite.toggle() } }
-    func toggleTrash(_ session: EditorSession) { edit(session) { $0.isTrashed.toggle() } }
+    func toggleTrash(_ session: EditorSession) {
+        edit(session) {
+            $0.restoreRequested = $0.isTrashed && $0.remoteID != nil ? true : nil
+            $0.isTrashed.toggle()
+        }
+    }
 
-    func useServerConflict(_ session: EditorSession) async {
-        guard let html = session.note.conflictSnapshot?.html ?? session.note.conflictHTML else { return }
+    func serverConflictMetadata(for session: EditorSession) async throws -> RemoteNoteSummary? {
+        guard let client, isConnected, let id = session.note.remoteID else { return nil }
+        let version = session.note.conflictSnapshot?.version ?? session.note.conflictVersion
+        let remote = try await client.fetch(noteID: id)
+        guard sessions[session.id] === session, self.client === client, let version, remote.summary.version == version else {
+            throw NoteStationError.versionConflict
+        }
+        return remote.summary
+    }
+
+    func useServerConflict(_ session: EditorSession) async -> Bool {
+        guard let html = session.note.conflictSnapshot?.html ?? session.note.conflictHTML else { return false }
+        let generation = accountGeneration, edits = session.editGeneration
         // Saving keeps a revision of the local draft before adopting the server.
         await save(session)
-        do { try await resolveSyncAttempt(for: session) } catch { errorMessage = error.localizedDescription; return }
+        guard session.saveError == nil, session.editGeneration == edits, generation == accountGeneration else { return false }
+        let metadata: RemoteNoteSummary?
+        do {
+            metadata = try await serverConflictMetadata(for: session)
+            guard session.editGeneration == edits, generation == accountGeneration else { return false }
+            try await resolveSyncAttempt(for: session)
+        } catch { errorMessage = error.localizedDescription; return false }
+        guard session.editGeneration == edits, generation == accountGeneration else { return false }
         var note = session.note
+        if let metadata {
+            note.title = metadata.title; note.notebookID = metadata.syncNotebookID
+            note.tags = metadata.tags; note.isTrashed = metadata.isTrashed; note.isFavorite = metadata.isFavorite
+            note.restoreRequested = nil
+        }
         note.originalHTML = html; note.baseHTML = html; note.serverVersion = note.conflictSnapshot?.version ?? note.conflictVersion
+        note.listedVersion = note.serverVersion
         if let snapshot = note.conflictSnapshot { note.attachments = snapshot.attachments }
         note.conflictHTML = nil; note.conflictVersion = nil; note.conflictSnapshot = nil; note.mode = .original
         note.markdown = ""; note.blocks = []; note.syncState = .synced
         session.note = note; session.editGeneration += 1
         await save(session, enqueue: false)
-        do { try await repository.acknowledge(noteID: note.id, revision: session.note.revision, serverVersion: note.serverVersion ?? "") } catch { errorMessage = error.localizedDescription }
+        guard session.saveError == nil, session.editGeneration == edits + 1, generation == accountGeneration else { return false }
+        do {
+            try await repository.acknowledge(noteID: note.id, revision: session.note.revision, serverVersion: note.serverVersion ?? "")
+            try await reload()
+            return true
+        } catch { errorMessage = error.localizedDescription; return false }
     }
 
     func keepLocalConflict(_ session: EditorSession) async {

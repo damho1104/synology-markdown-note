@@ -519,3 +519,17 @@
 
 "Uploading %@/%@" = "업로드 중 %@/%@";
 "Syncing…" = "동기화 중…";
+
+"Sync on Hold" = "동기화 보류";
+"No Notes on Hold" = "동기화가 보류된 메모가 없습니다";
+"Sync Conflict" = "동기화 충돌";
+"Verification Pending" = "확인 대기";
+"Next check: %@" = "다음 확인 %@";
+"Compare and Resolve…" = "비교하고 해결…";
+"Check This Note Again" = "이 메모 다시 확인";
+"Convert to Markdown and Upload…" = "마크다운으로 변환해 업로드…";
+"Convert and Upload" = "변환 및 업로드";
+"The original is kept in this Mac’s note history. The Markdown version will be queued for upload." = "원본은 이 Mac의 메모 이력에 보관됩니다. 마크다운 버전은 업로드 대기열에 추가됩니다.";
+"Keep Only on This Mac…" = "이 Mac에만 보관…";
+"Keep on This Mac" = "이 Mac에 보관";
+"The note stays in this Mac’s Trash and is removed from the upload queue." = "메모는 이 Mac의 휴지통에 남고 업로드 대기열에서 빠집니다.";

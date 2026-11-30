@@ -32,7 +32,7 @@ enum EditorMode: String, CaseIterable {
 }
 
 enum LibraryFilter: Hashable {
-    case all, favorites, notebook(String), stack(String), tag(String), smart(UUID), trash, graph
+    case all, favorites, notebook(String), stack(String), tag(String), smart(UUID), trash, graph, syncHold
     var title: String {
         switch self {
         case .all: return appText("All Notes")
@@ -43,6 +43,7 @@ enum LibraryFilter: Hashable {
         case .smart: return appText("Smart Notebook")
         case .trash: return appText("Trash")
         case .graph: return appText("Note Graph")
+        case .syncHold: return appText("Sync on Hold")
         }
     }
 }

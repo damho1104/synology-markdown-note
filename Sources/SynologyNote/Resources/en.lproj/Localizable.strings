@@ -519,3 +519,17 @@
 
 "Uploading %@/%@" = "Uploading %@/%@";
 "Syncing…" = "Syncing…";
+
+"Sync on Hold" = "Sync on Hold";
+"No Notes on Hold" = "No Notes on Hold";
+"Sync Conflict" = "Sync Conflict";
+"Verification Pending" = "Verification Pending";
+"Next check: %@" = "Next check: %@";
+"Compare and Resolve…" = "Compare and Resolve…";
+"Check This Note Again" = "Check This Note Again";
+"Convert to Markdown and Upload…" = "Convert to Markdown and Upload…";
+"Convert and Upload" = "Convert and Upload";
+"The original is kept in this Mac’s note history. The Markdown version will be queued for upload." = "The original is kept in this Mac’s note history. The Markdown version will be queued for upload.";
+"Keep Only on This Mac…" = "Keep Only on This Mac…";
+"Keep on This Mac" = "Keep on This Mac";
+"The note stays in this Mac’s Trash and is removed from the upload queue." = "The note stays in this Mac’s Trash and is removed from the upload queue.";

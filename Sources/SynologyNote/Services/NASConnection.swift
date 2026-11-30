@@ -108,7 +108,7 @@ extension LibraryStore {
                 let assets = try AttachmentStore(directory: directory.appendingPathComponent("assets"))
                 accountGeneration += 1
                 repository = repo; attachments = assets
-                sessions = [:]; summaries = []; notebooks = []
+                sessions = [:]; summaries = []; notebooks = []; syncHolds = [:]
                 savedSearches = []; savedSearchMatches = [:]; backlinks = [:]; noteGraph = NoteGraph()
                 search = ""; fullTextMatches = []; resetAdvancedFilters()
             }

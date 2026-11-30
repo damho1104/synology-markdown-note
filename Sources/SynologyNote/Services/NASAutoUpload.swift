@@ -48,7 +48,17 @@ extension LibraryStore {
             }
         }
     }
-    func pushPendingUploads(respectRetrySchedule: Bool = false) async {
+    var canRetryHeldUpload: Bool {
+        automaticUploadReady && !isPushing && !isRefreshing && !isManagingStacks
+            && deletingNotebookIDs.isEmpty && deletingNoteIDs.isEmpty
+    }
+
+    func retryHeldUpload(noteID: UUID) async {
+        guard let hold = syncHolds[noteID], hold.state != .conflict, hold.nextAttemptAt != .distantFuture else { return }
+        await pushPendingUploads(noteID: noteID)
+    }
+
+    func pushPendingUploads(respectRetrySchedule: Bool = false, noteID: UUID? = nil) async {
         guard let coordinator = syncCoordinator, isConnected, !isPushing, !isRefreshing, !isManagingStacks, deletingNotebookIDs.isEmpty, deletingNoteIDs.isEmpty,
               automaticUploadReady else { return }
         let generation = connectionGeneration, account = accountGeneration, repo = repository
@@ -66,7 +76,7 @@ extension LibraryStore {
             let queued = Dictionary(uniqueKeysWithValues: try await repo.pendingOperations().map { ($0.id, $0) })
             let notebookMigrationError: NoteStationError?
             do {
-                try await migrateLegacyNotebooks()
+                if noteID == nil { try await migrateLegacyNotebooks() }
                 notebookMigrationError = nil
             } catch let error as NoteStationError {
                 guard case .notebookWriteUncertain = error else { throw error }
@@ -75,7 +85,7 @@ extension LibraryStore {
             }
             guard generation == connectionGeneration, account == accountGeneration else { return }
             var eligible: Set<UUID> = []
-            for operation in try await repo.pendingOperations() {
+            for operation in try await repo.pendingOperations() where noteID == nil || operation.noteID == noteID {
                 if let note = try await repo.note(id: operation.noteID), isNASNotebook(note.notebookID) { eligible.insert(note.id) }
             }
             let batchError = await coordinator.push(noteIDs: eligible, respectRetrySchedule: respectRetrySchedule) { [weak self] processed, total in
@@ -94,11 +104,12 @@ extension LibraryStore {
             guard generation == connectionGeneration, account == accountGeneration else { return }
             uploadError = nil
             pendingUploadCount = remaining.count
-            let pending = remaining.filter { eligible.contains($0.noteID) }
+            let processedPending = remaining.filter { eligible.contains($0.noteID) }
+            let pending = noteID == nil ? processedPending : remaining
             if uploadProgress != nil {
-                logEvent(.uploadCompleted, fields: ["count": String(eligible.count), "pending": String(pending.count)])
+                logEvent(.uploadCompleted, fields: ["count": String(eligible.count), "pending": String(processedPending.count)])
             }
-            for operation in pending {
+            for operation in processedPending {
                 let previous = queued[operation.id]
                 guard previous?.state != operation.state || previous?.attempts != operation.attempts else { continue }
                 logEvent(.uploadPending, noteID: operation.noteID, fields: ["state": operation.state.rawValue, "attempts": String(operation.attempts)])

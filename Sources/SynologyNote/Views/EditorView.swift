@@ -7,9 +7,12 @@ struct EditorView: View {
     @Binding var mode: EditorMode
     @Binding var inspector: Bool
     var insertNoteLinkRequest = 0
+    var showsSyncResolution = false
     @State private var position = EditorPosition()
     @State private var previewLine: Int?
     @State private var comparing = false
+    @State private var confirmingUploadConversion = false
+    @State private var confirmingLocalDraft = false
     @State private var showingLinkPicker = false
     @State private var linkSelection = NSRange(location: 0, length: 0)
     @State private var linkSourceSnapshot = ""
@@ -52,7 +55,8 @@ struct EditorView: View {
                     Image(systemName: "arrow.triangle.branch").foregroundStyle(.orange)
                     Text(appText("This Mac and the server have different changes.")).font(.callout)
                     Spacer()
-                    Button(appText("Compare")) { comparing = true }
+                    Button(appText(showsSyncResolution ? "Compare and Resolve…" : "Compare")) { comparing = true }
+                        .disabled(library.isPushing)
                 }.padding(12).background(.orange.opacity(0.08))
             }
             if session.note.isTrashed {
@@ -64,7 +68,9 @@ struct EditorView: View {
                         .help(appText("Connect to the NAS and sync the Trash to permanently delete this note."))
                 }.padding(12).background(.quaternary)
             }
-            if session.note.syncState == .failed,
+            if showsSyncResolution, let hold = library.syncHolds[session.id], hold.state != .conflict {
+                syncResolution(hold)
+            } else if session.note.syncState == .failed,
                AppLocalization.syncRequiresManualReview(session.note.lastError),
                let message = AppLocalization.syncAttentionMessage(session.note.lastError) {
                 Label(message, systemImage: "exclamationmark.circle")
@@ -86,6 +92,40 @@ struct EditorView: View {
         }
         .onChange(of: insertNoteLinkRequest) { _, _ in openLinkPicker() }
         .id(session.id)
+    }
+
+    private func syncResolution(_ hold: PendingOperation) -> some View {
+        HStack(spacing: 12) {
+            Label(AppLocalization.syncErrorMessage(hold.error) ?? appText("Sync on Hold"), systemImage: "exclamationmark.triangle")
+                .font(.callout)
+            Spacer(minLength: 8)
+            if library.canKeepTrashedDraftLocally(session) {
+                Button(appText("Keep Only on This Mac…")) { confirmingLocalDraft = true }
+                    .disabled(library.isPushing || session.isSaving || session.editGeneration != session.savedGeneration)
+            } else if library.canConvertHeldDraft(session) {
+                Button(appText("Convert to Markdown and Upload…")) { confirmingUploadConversion = true }
+                    .disabled(library.isPushing || session.isSaving)
+            } else if hold.nextAttemptAt != .distantFuture {
+                Button(appText("Check This Note Again")) {
+                    Task { await library.retryHeldUpload(noteID: session.id) }
+                }
+                .disabled(!library.canRetryHeldUpload)
+            }
+        }
+        .padding(12)
+        .background(.orange.opacity(0.08))
+        .confirmationDialog(appText("Convert to Markdown and Upload…"), isPresented: $confirmingUploadConversion, titleVisibility: .visible) {
+            Button(appText("Convert and Upload")) { Task { await library.convertHeldDraft(session) } }
+            Button(appText("Cancel"), role: .cancel) {}
+        } message: {
+            Text(appText("The original is kept in this Mac’s note history. The Markdown version will be queued for upload."))
+        }
+        .confirmationDialog(appText("Keep Only on This Mac…"), isPresented: $confirmingLocalDraft, titleVisibility: .visible) {
+            Button(appText("Keep on This Mac")) { Task { await library.keepTrashedDraftLocally(session) } }
+            Button(appText("Cancel"), role: .cancel) {}
+        } message: {
+            Text(appText("The note stays in this Mac’s Trash and is removed from the upload queue."))
+        }
     }
 
     private var header: some View {
@@ -231,19 +271,48 @@ private struct ConflictView: View {
     @Environment(LibraryStore.self) private var library
     @Environment(\.dismiss) private var dismiss
     let session: EditorSession
+    @State private var serverSummary: RemoteNoteSummary?
+    @State private var resolving = false
+
     var body: some View {
         VStack(spacing: 16) {
             Text(appText("Review Conflicting Changes")).font(.title2.bold())
             Text(appText("Whichever version you choose, the other is kept in local history or as a copy.")).foregroundStyle(.secondary)
             HSplitView {
-                VStack { Text(appText("This Mac")).font(.headline); PreviewView(markdown: session.note.mode == .markdown ? session.note.markdown : nil, originalHTML: session.note.originalHTML, blocks: session.note.blocks, attachments: session.note.attachments, assetStore: library.attachments) }
-                VStack { Text("NAS").font(.headline); PreviewView(markdown: nil, originalHTML: session.note.conflictHTML, blocks: [], attachments: session.note.attachments, assetStore: library.attachments) }
+                VStack {
+                    Text(appText("This Mac")).font(.headline)
+                    if serverSummary != nil { metadata(tags: session.note.tags, trashed: session.note.isTrashed) }
+                    PreviewView(markdown: session.note.mode == .markdown ? session.note.markdown : nil, originalHTML: session.note.originalHTML, blocks: session.note.blocks, attachments: session.note.attachments, assetStore: library.attachments)
+                }
+                VStack {
+                    Text("NAS").font(.headline)
+                    if let serverSummary { metadata(tags: serverSummary.tags, trashed: serverSummary.isTrashed) }
+                    PreviewView(markdown: nil, originalHTML: session.note.conflictHTML, blocks: [], attachments: session.note.attachments, assetStore: library.attachments)
+                }
             }
             HStack {
                 Button(appText("Later")) { dismiss() }; Spacer()
-                Button(appText("Use Server Version")) { Task { await library.useServerConflict(session); dismiss() } }
+                Button(appText("Use Server Version")) {
+                    resolving = true
+                    Task {
+                        defer { resolving = false }
+                        if await library.useServerConflict(session) { dismiss() }
+                    }
+                }
                 Button(appText("Keep This Mac’s Version")) { Task { await library.keepLocalConflict(session); dismiss() } }
-            }
-        }.padding(24).frame(width: 920, height: 620)
+            }.disabled(resolving || library.isPushing)
+        }
+        .padding(24).frame(width: 920, height: 620)
+        .task { serverSummary = try? await library.serverConflictMetadata(for: session) }
+    }
+
+    private func metadata(tags: [String], trashed: Bool) -> some View {
+        HStack {
+            Label(tags.isEmpty ? appText("No Tags") : tags.map { "#" + $0 }.joined(separator: "  "), systemImage: "tag")
+            if trashed { Label(appText("Trash"), systemImage: "trash") }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
     }
 }

@@ -701,8 +701,11 @@ export function Workspace({
     });
   }, [changeActiveDraft]);
 
+  // A safely rejected save still permits staging and checking its temporary files.
+  // The note save itself remains blocked until the user rechecks it.
   const queue = useUploadQueue(uploads, session.csrf_token,
-    !!(route.compose && saving || detail?.trashed || draft?.sync_issue), reviewingUploads, patchUpload);
+    !!(route.compose && saving || detail?.trashed || draft?.sync_issue === "conflict"), reviewingUploads, patchUpload);
+  const hasLocalUploadFiles = () => queue.files.size > 0;
   const canAttachFormatted = !!(editing && !reviewingUploads && !route.compose && detail?.html_text_preview &&
     !detail.locked && !detail.trashed && draft?.key === activeKey && draft.text_changes !== undefined);
   const canAttach = canAttachFormatted || !!(editing && !reviewingUploads && draft?.key === activeKey &&
@@ -1061,8 +1064,9 @@ export function Workspace({
           writeRoute(current.route, historyIndex.current, true, historyLocation.current, historyScope.current);
         }
       };
-      if (current.saving || (current.activeKey !== destination && current.attachmentsBlocked && !current.draft?.resume_paused)) {
-        if (current.attachmentsBlocked) setAttachmentError(t("workspace.finishOrCancelAttachmentUploadsBeforeLeaving"));
+      const cannotLeaveAttachments = hasLocalUploadFiles() || current.attachmentsBlocked && !current.draft?.resume_paused;
+      if (current.saving || (current.activeKey !== destination && cannotLeaveAttachments)) {
+        if (cannotLeaveAttachments) setAttachmentError(t("workspace.finishOrCancelAttachmentUploadsBeforeLeaving"));
         restore();
         return;
       }
@@ -1438,7 +1442,7 @@ export function Workspace({
   async function traverseHistory(direction: -1 | 1) {
     if (saving || writeInFlight.current) return;
     const keepHeld = canLeaveReview || canLeaveHeldView;
-    if (navigating.current.attachmentsBlocked && (!keepHeld || queue.isBusy())) {
+    if (hasLocalUploadFiles() || navigating.current.attachmentsBlocked && (!keepHeld || queue.isBusy())) {
       setAttachmentError(t("workspace.finishOrCancelAttachmentUploadsBeforeLeaving"));
       return;
     }
@@ -1452,7 +1456,7 @@ export function Workspace({
     if (saving || writeInFlight.current) return false;
     const keepHeld = canLeaveReview || canLeaveHeldView ||
       next.filter === "sync-hold" && !!(draft?.review_required || draft?.sync_issue);
-    if (navigating.current.attachmentsBlocked && (!keepHeld || queue.isBusy())) {
+    if (hasLocalUploadFiles() || navigating.current.attachmentsBlocked && (!keepHeld || queue.isBusy())) {
       setAttachmentError(t("workspace.finishOrCancelAttachmentUploadsBeforeLeaving"));
       return false;
     }
@@ -2220,7 +2224,7 @@ export function Workspace({
     const keepHeld = source && source.key === current.activeKey &&
       (source.review_required || source.resume_paused || source.sync_issue);
     setMessage("");
-    if (queue.isBusy() || (!keepHeld && (current.attachmentsBlocked || uploads?.items.some(item =>
+    if (hasLocalUploadFiles() || queue.isBusy() || (!keepHeld && (current.attachmentsBlocked || uploads?.items.some(item =>
       item.phase !== "committed" && !referencedUploads.has(item.id))))) {
       setMessage(t("workspace.finishOrCancelAttachmentUploadsBeforeSigningOut"));
       return;

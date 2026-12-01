@@ -447,10 +447,22 @@ public actor NoteStationClient {
             summaries.removeValue(forKey: noteID)
             return
         }
-        guard try flag(current, "recycle") == true else {
+        guard try string(current, "ver") == baseVersion else { throw NoteStationError.versionConflict }
+        let isTrashed: Bool
+        if let recycle = try flag(current, "recycle") {
+            isTrashed = recycle
+        } else {
+            // Some Note/get responses omit recycle. Only a fresh listing for
+            // this exact ID and version can supply the missing field.
+            let listed = try await notes().first { $0.id == noteID }
+            try requireValidationConnection(attempt)
+            guard let listed else { throw SyncError.trashUncertain }
+            guard listed.version == baseVersion else { throw NoteStationError.versionConflict }
+            isTrashed = listed.isTrashed
+        }
+        guard isTrashed else {
             throw NoteStationError.invalidArgument(coreText("Only notes in the Trash can be permanently deleted"))
         }
-        guard try string(current, "ver") == baseVersion else { throw NoteStationError.versionConflict }
         // The v3 delete request has no documented atomic version precondition.
         do {
             _ = try await request(api: Self.noteAPI, method: "delete", cap: 3, minimum: 3,

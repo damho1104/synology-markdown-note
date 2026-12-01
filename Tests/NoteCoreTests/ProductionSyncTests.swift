@@ -562,6 +562,7 @@ final class ProductionNAS: @unchecked Sendable {
     private var deleteReadbackFailure = false, missingGetFailure: Int?
     private var nestedDeleteReadback = false, nextReadIsNested = false
     private var inaccessibleNotes: Set<String> = []
+    private var detailRecycle: [String: Bool?] = [:]
     private var failReadAfterTrash = false, failRead = false
     private var loseRestore = false, restoreRequests = 0
     func loseNextRestoreResponseAndReadback() { lock.lock(); loseRestore = true; lock.unlock() }
@@ -575,6 +576,10 @@ final class ProductionNAS: @unchecked Sendable {
     func readCount() -> Int { lock.lock(); defer { lock.unlock() }; return reads }
     func normalizeCodeBlocksOnWrite(damageContent: Bool = false) { lock.lock(); normalizeCode = true; damageCode = damageContent; lock.unlock() }
     func failNextDeleteReadback() { lock.lock(); defer { lock.unlock() }; deleteReadbackFailure = true }
+    func overrideRecycleInDetail(for id: String, value: Bool?) {
+        lock.lock(); defer { lock.unlock() }
+        detailRecycle.updateValue(value, forKey: id)
+    }
     func rejectReads(for id: String) { lock.lock(); defer { lock.unlock() }; inaccessibleNotes.insert(id) }
     func loseNextDeleteResponse() { lock.lock(); loseDelete = true; lock.unlock() }
     func keepNoteWithNestedMissingReadback() {
@@ -703,7 +708,9 @@ final class ProductionNAS: @unchecked Sendable {
                 if let errorCode = missingGetFailure { missingGetFailure = nil; return error(errorCode) }
                 return error(1054)
             }
-            return response(note.row)
+            var row = note.row
+            if let override = detailRecycle[id] { row["recycle"] = override }
+            return response(row)
         }
         if method == "download", let id = string("object_id"), let file = string("file_id"), let asset = notes[id]?.files[file] {
             downloads.append(asset.name)

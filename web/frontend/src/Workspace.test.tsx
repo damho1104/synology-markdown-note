@@ -2044,16 +2044,55 @@ function attachmentHarness(markdown = 'base') {
   return {markdownNote, transfers, metadata, lookup, fetchMock}
 }
 
-async function attachmentEditor(workspaceStatus?: Parameters<typeof mount>[1]) {
+async function attachmentEditor(workspaceStatus?: Parameters<typeof mount>[1], onLogout?: Parameters<typeof mount>[0]) {
   if (!Range.prototype.getClientRects) {
     Range.prototype.getClientRects = () => Object.assign([], {item: () => null});
     Range.prototype.getBoundingClientRect = () => new DOMRect();
   }
-  const {container} = mount(undefined, workspaceStatus)
+  const {container} = mount(onLogout, workspaceStatus)
   await screen.findByLabelText('노트 제목')
   fireEvent.click(screen.getByRole('button', {name:'분할'}))
   return container.querySelector<HTMLElement>('.cm-content')!
 }
+
+it('keeps memory-only attachments in a held draft by blocking sign-out', async () => {
+  const {transfers} = attachmentHarness()
+  const key = trashDraftKey('note1')
+  sessionStorage.setItem(key, JSON.stringify({...retryableDraft, sync_issue:'conflict'}))
+  const logout = vi.fn(async () => {})
+  await attachmentEditor(undefined, logout)
+  fireEvent.change(screen.getByLabelText('첨부할 파일 선택'), {
+    target:{files:[new File(['unsent'], 'unsent.pdf')]},
+  })
+  await screen.findByText('unsent.pdf')
+  expect(transfers).toHaveLength(0)
+  fireEvent.click(screen.getByRole('button', {name:'로그아웃'}))
+  await screen.findByText("로그아웃하려면 진행 중인 첨부파일을 완료하거나 취소하세요.")
+  expect(logout).not.toHaveBeenCalled()
+  expect(JSON.parse(sessionStorage.getItem(key)!)).toMatchObject({attachments:{items:[{name:'unsent.pdf'}]}})
+})
+
+it('verifies a rejected upload while keeping the note held until explicit retry', async () => {
+  const {transfers, metadata, lookup, fetchMock, markdownNote} = attachmentHarness()
+  await attachmentEditor()
+  fireEvent.change(screen.getByLabelText('첨부할 파일 선택'), {
+    target:{files:[new File(['doc'], 'retry.pdf')]},
+  })
+  await waitFor(() => expect(transfers).toHaveLength(1))
+  transfers[0].resolve(Response.json(metadata(0)))
+  await waitFor(() => expect(writes).toHaveLength(1), {timeout:2000})
+  lookup.set(transfers[0].path, Response.json(metadata(0)))
+  resolveSave(Response.json({error:'UPLOAD_NOT_READY'}, {status:409}))
+  await waitFor(() => expect(fetchMock.mock.calls.some(([path, init]) =>
+    path === transfers[0].path && (init?.method === undefined || init.method === 'GET'))).toBe(true))
+  expect(writes).toHaveLength(1)
+  fireEvent.click(await screen.findByRole('button', {name:'자동 저장 다시 시도'}))
+  await waitFor(() => expect(writes).toHaveLength(2), {timeout:2000})
+  expect(transfers).toHaveLength(1)
+  resolveSave(Response.json({...markdownNote, version:'v2', markdown:writes[1].markdown,
+    attachment_bindings:{[metadata(0).upload_id]:'file1'}}))
+  await screen.findByText('✓ NAS에 자동 저장됨')
+})
 
 it('sends raw files with bounded concurrency and inserts in selection order using server image metadata', async () => {
   const {transfers, metadata} = attachmentHarness()

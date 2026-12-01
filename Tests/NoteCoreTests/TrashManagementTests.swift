@@ -269,6 +269,22 @@ import Testing
         #expect(try await f.client.notes().count == 1)
     }
 
+    @Test(arguments: [nil, false] as [Bool?])
+    func onlyFallsBackOnMissingRecycleInDetail(detailRecycle: Bool?) async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let store = try makeStore(f)
+        defer { store.uploadTask?.cancel(); store.uploadLoop?.cancel() }
+        var draft = NoteRecord(notebookID: "book", markdown: "trashed"); draft.isTrashed = true
+        let saved = try await store.repository.save(draft)
+        await store.pushPendingUploads()
+        let note = try #require(try await store.repository.note(id: saved.id))
+        let remoteID = try #require(note.remoteID)
+        f.server.overrideRecycleInDetail(for: remoteID, value: detailRecycle)
+        let result = try await store.emptyTrash(noteIDs: [saved.id])
+        #expect(result.deleted == (detailRecycle == nil ? 1 : 0))
+        #expect(f.server.deleteCount() == (detailRecycle == nil ? 1 : 0))
+    }
+
     private func makeStore(_ f: ProductionFixture) throws -> LibraryStore {
         let store = try LibraryStore(root: f.root.appendingPathComponent("app"), profile: ConnectionProfile(server: "https://\(f.server.host)", username: "test", keepOffline: false), preferences: UserDefaults(suiteName: UUID().uuidString)!)
         store.client = f.client; store.isConnected = true

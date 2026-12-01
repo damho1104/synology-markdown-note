@@ -573,15 +573,17 @@ public actor NoteRepository {
     }
 
     public func purgeConfirmedTrash(noteID: UUID, remoteID: String, revision: Int? = nil) throws -> [NoteAttachment] {
-        try purgeNote(noteID: noteID, revision: revision, confirmedRemoteID: remoteID, allowUnverifiedTrash: false)
+        try purgeNote(noteID: noteID, revision: revision, confirmedRemoteID: remoteID, allowUnverifiedTrash: false, expectedHoldID: nil)
     }
 
-    public func purgeLocalDraft(noteID: UUID, revision: Int, allowUnverifiedTrash: Bool = false) throws -> [NoteAttachment] {
-        try purgeNote(noteID: noteID, revision: revision, confirmedRemoteID: nil, allowUnverifiedTrash: allowUnverifiedTrash)
+    public func purgeLocalDraft(noteID: UUID, revision: Int, allowUnverifiedTrash: Bool = false,
+                                expectedHoldID: UUID? = nil) throws -> [NoteAttachment] {
+        try purgeNote(noteID: noteID, revision: revision, confirmedRemoteID: nil,
+                      allowUnverifiedTrash: allowUnverifiedTrash, expectedHoldID: expectedHoldID)
     }
 
     private func purgeNote(noteID: UUID, revision: Int?, confirmedRemoteID: String?,
-                           allowUnverifiedTrash: Bool) throws -> [NoteAttachment] {
+                           allowUnverifiedTrash: Bool, expectedHoldID: UUID?) throws -> [NoteAttachment] {
         var unused: [NoteAttachment] = []
         try transaction {
             guard let note = try note(id: noteID), revision == nil || note.revision == revision else {
@@ -602,6 +604,11 @@ public actor NoteRepository {
                 guard note.remoteID == nil, attempt.isEmpty,
                       operation?.state != .uncertain, operation?.state != .conflict else {
                     throw SyncError.trashUncertain
+                }
+                if let expectedHoldID {
+                    guard operation?.id == expectedHoldID, operation?.state == .failed else {
+                        throw RepositoryError(message: coreText("Review pending changes first."))
+                    }
                 }
             }
             let history = try revisions(noteID: noteID)

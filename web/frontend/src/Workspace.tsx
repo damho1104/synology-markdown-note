@@ -1467,7 +1467,7 @@ export function Workspace({
 
   async function save(explicitResume = false): Promise<boolean> {
     if (!draft || !activeDraftKey || writeInFlight.current || saving || saveFailure || composingNow.current ||
-        draft.review_required || (draft.resume_paused && (!explicitResume || unresolvedRecoveryLinks)) ||
+        draft.review_required || draft.sync_issue || (draft.resume_paused && (!explicitResume || unresolvedRecoveryLinks)) ||
         navigating.current.attachmentsBlocked) return false;
     if (
       !route.compose &&
@@ -1679,7 +1679,7 @@ export function Workspace({
   }
   saveLatest.current = save;
   useEffect(() => {
-    if (!editing || !dirty || saving || composing || saveFailure || !draft || draft.review_required ||
+    if (!editing || !dirty || saving || composing || saveFailure || !draft || draft.review_required || draft.sync_issue ||
         draft.resume_paused || attachmentsBlocked) return;
     if (draft.formattedWrites?.length) {
       void saveLatest.current();
@@ -1917,11 +1917,11 @@ export function Workspace({
     setRevision(value => value + 1);
   }
 
-  async function recheckHeldDraft() {
+  async function recheckHeldDraft(explicitResume = false) {
     if (saving || writeInFlight.current || !draft || !activeDraftKey) return;
     if (route.compose) {
       if (draft.review_required) await recoverCreate(draft, activeDraftKey);
-      else if (draft.sync_issue === "safe") retryHeldSave();
+      else if (draft.sync_issue === "safe") rearmHeldSave(explicitResume);
       else if (draftIsLocalOnly(draft)) setNoteActionNotice(createStatus("absent"));
       return;
     }
@@ -1930,14 +1930,16 @@ export function Workspace({
       await reviewAcknowledged();
       return;
     }
-    const key = activeKey;
     try {
       const fresh = await request<NoteDetail>(`/api/notes/${encodeURIComponent(route.note)}`);
-      if (writeInFlight.current || navigating.current.activeKey !== key) return;
+      if (writeInFlight.current || navigating.current.draft !== draft ||
+          navigating.current.draftKey !== activeDraftKey) return;
       setNoteError("");
-      if (fresh.version !== draft.version || fresh.trashed || writeInProgress(fresh)) {
+      if (fresh.id !== route.note || fresh.notebook_id !== draft.notebook_id ||
+          !fresh.version || fresh.version !== draft.version || fresh.trashed) {
         changeActiveDraft(source => {
-          const next = {...source, sync_issue:"conflict" as const, trash_observed:fresh.trashed};
+          const next = {...source, sync_issue:"conflict" as const, trash_observed:fresh.trashed,
+            trash_version:fresh.trashed ? fresh.version : undefined};
           draftStore(activeDraftKey, next);
           return next;
         });
@@ -1946,18 +1948,41 @@ export function Workspace({
       } else if (draft.sync_issue === "conflict") {
         setCompare(fresh);
       } else if (draft.sync_issue === "safe") {
+        if (writeInProgress(fresh)) {
+          setNoteError(t("workspace.heldSaveWaitingForNas"));
+          return;
+        }
+        const editable = !fresh.locked && (draft.markdown !== undefined
+          ? fresh.editable && fresh.markdown !== undefined
+          : fresh.markdown === undefined && (fresh.editable || !!fresh.html_text_preview) &&
+            (draft.text_changes === undefined || draft.text_layout === fresh.html_text_layout));
+        if (!editable) {
+          setNoteError({cause:new ApiFailure("DOCUMENT_READ_ONLY",409)});
+          return;
+        }
         setDetail(fresh);
-        if (fresh.editable || fresh.html_text_preview) retryHeldSave();
-        else setNoteError({cause:new ApiFailure("DOCUMENT_READ_ONLY",409)});
+        setEditing(true);
+        rearmHeldSave(explicitResume);
       }
     } catch (error) {
-      if (navigating.current.activeKey === key) handleError(error, setNoteError);
+      if (navigating.current.draft === draft && navigating.current.draftKey === activeDraftKey)
+        handleError(error, setNoteError);
     }
   }
 
-  function retryHeldSave() {
-    changeActiveDraft(source => ({...source, sync_issue:undefined, sync_error:undefined}));
+  function rearmHeldSave(explicitResume: boolean) {
+    if (composingNow.current || navigating.current.attachmentsBlocked || unresolvedRecoveryLinks) {
+      setNoteError(t("workspace.heldSaveBlocked"));
+      return;
+    }
+    if (draft?.resume_paused && !explicitResume) {
+      setNoteError(t("workspace.heldSavePaused"));
+      return;
+    }
+    changeActiveDraft(source => ({...source, sync_issue:undefined, sync_error:undefined,
+      resume_paused:explicitResume ? false : source.resume_paused}));
     setSaveFailure(null);
+    setCompare(null);
     setNoteError("");
   }
 
@@ -2111,17 +2136,21 @@ export function Workspace({
 
   async function deleteTrash(one?: {id:string; title:string; version:string}) {
     const bulk = !one;
-    if ((one && status.read_only) || (bulk && listLoading && !status.read_only)) return;
+    if (bulk && listLoading) return;
     if (trashWriteBusy()) {
       (bulk ? setMessage : setNoteError)(t("workspace.checkBeforeDeleting"));
       return;
     }
-    const remote = one ? [one] : status.read_only ? [] : remoteTrash;
+    const remote = one ? [one] : remoteTrash;
     const locals = bulk ? localTrash : [];
     const total = bulk ? remoteTrash.length + offlineTrash.length + locals.length : 1;
     if (!total || !window.confirm(one
       ? t("workspace.permanentlyDeleteConfirm", one.title || t("common.untitled"))
       : t("workspace.emptyTrashConfirm", total))) return;
+    const primaryDrafts = new Map(remote.map(({id}) => {
+      const key = draftPrefix + `note:${id}`;
+      return [key, JSON.stringify(draftRead(key))];
+    }));
 
     listMutationVersion.current += 1;
     writeInFlight.current = true;
@@ -2141,9 +2170,10 @@ export function Workspace({
           });
           if (result.deleted !== true) throw new UiError("workspace.trashDeleteNotConfirmed");
           deleted.add(item.id);
-          for (const entry of readStoredDrafts(draftPrefix)) {
-            if (entry.draft.key === `note:${item.id}`) removeStoredDraft(entry.storageKey);
-          }
+          const key = draftPrefix + `note:${item.id}`;
+          const stored = draftRead(key);
+          if (stored?.key === `note:${item.id}` && JSON.stringify(stored) === primaryDrafts.get(key))
+            removeStoredDraft(key);
           if (item.id === route.note) selectedRemoved = true;
         } catch (error) {
           if (one) {
@@ -2185,29 +2215,53 @@ export function Workspace({
 
   async function logout() {
     if (saving || writeInFlight.current) return;
-    if (!canLeaveReview && (navigating.current.attachmentsBlocked || uploads?.items.some(item =>
-      item.phase !== "committed" && !referencedUploads.has(item.id)))) {
-      setAttachmentError(t("workspace.finishOrCancelAttachmentUploadsBeforeSigningOut"));
+    const current = navigating.current;
+    const source = current.draft;
+    const keepHeld = source && source.key === current.activeKey &&
+      (source.review_required || source.resume_paused || source.sync_issue);
+    setMessage("");
+    if (queue.isBusy() || (!keepHeld && (current.attachmentsBlocked || uploads?.items.some(item =>
+      item.phase !== "committed" && !referencedUploads.has(item.id))))) {
+      setMessage(t("workspace.finishOrCancelAttachmentUploadsBeforeSigningOut"));
       return;
     }
-    if (dirty && !canLeaveReview && (!await saveLatest.current() || saveHasMore.current)) return;
-    void onLogout()
-      .then(() => {
-        // Clear ordinary drafts, retaining unresolved/reviewed edits for this tab.
-        try {
-          for (let i = sessionStorage.length - 1; i >= 0; i--) {
-            const key = sessionStorage.key(i);
-            if (!key?.startsWith(draftPrefix)) continue;
-            const stored = draftRead(key);
-            if (!stored?.review_required && !stored?.resume_paused && !stored?.sync_issue &&
-                !stored?.local_trash && !key.startsWith(draftPrefix + (stored?.key ?? "") + ":held:"))
-              sessionStorage.removeItem(key);
-          }
-        } catch {
-          /* Session may be disabled. */
+    if (composingNow.current) {
+      setMessage(t("workspace.finishEditingBeforeSigningOut"));
+      return;
+    }
+    if (keepHeld && current.draftKey) {
+      draftStore(current.draftKey, source);
+      if (JSON.stringify(draftRead(current.draftKey)) !== JSON.stringify(source)) {
+        setMessage(t("workspace.couldNotKeepDraftBeforeSigningOut"));
+        return;
+      }
+    } else if (current.dirty && (!await saveLatest.current() || saveHasMore.current)) {
+      setMessage(t("workspace.checkDraftBeforeSigningOut"));
+      return;
+    }
+    writeInFlight.current = true;
+    setSavingAction("note-action");
+    try {
+      await onLogout();
+      // Clear ordinary drafts after sign-out succeeds.
+      try {
+        for (let i = sessionStorage.length - 1; i >= 0; i--) {
+          const key = sessionStorage.key(i);
+          if (!key?.startsWith(draftPrefix)) continue;
+          const stored = draftRead(key);
+          if (!stored?.review_required && !stored?.resume_paused && !stored?.sync_issue &&
+              !stored?.local_trash && !key.startsWith(draftPrefix + (stored?.key ?? "") + ":held:"))
+            draftDelete(key);
         }
-      })
-      .catch((error) => handleError(error, setNoteError));
+      } catch {
+        /* Session storage may be disabled. */
+      }
+    } catch (error) {
+      handleError(error, display => setMessage(displayError(display)));
+    } finally {
+      writeInFlight.current = false;
+      setSavingAction(null);
+    }
   }
 
   async function openInternalLink(destination: string) {
@@ -2943,9 +2997,9 @@ export function Workspace({
               <button onClick={() => void loadLists()}>{t("workspace.retry")}</button>
             </div>
           )}
-          {route.filter === "trash" && (localTrash.length > 0 || !status.read_only && remoteTrash.length > 0) &&
+          {route.filter === "trash" && (localTrash.length > 0 || remoteTrash.length > 0) &&
             <div className="list-controls">
-              <button className="native-button" disabled={saving || listLoading && !status.read_only} onClick={() => void deleteTrash()}>
+              <button className="native-button" disabled={saving || listLoading} onClick={() => void deleteTrash()}>
                 {t("workspace.emptyTrash")}
               </button>
             </div>}
@@ -3209,17 +3263,18 @@ export function Workspace({
               {noteError && (
                 <div className="workspace-alert error" role="alert">
                   {displayError(noteError)}
-                  {saveFailure === "safe" && <button className="native-button" onClick={() => void retryHeldSave()}>{t("workspace.retryAutosave")}</button>}
+                  {saveFailure === "safe" && !draft?.resume_paused &&
+                    <button className="native-button" disabled={saving} onClick={() => void recheckHeldDraft()}>{t("workspace.retryAutosave")}</button>}
                 </div>
               )}
               {selectedTrash && route.note && (
                 <div className="workspace-alert">
-                  {!status.read_only && <button className="native-button" disabled={saving || writeInProgress(selectedTrashDetail)}
+                  <button className="native-button" disabled={saving || writeInProgress(selectedTrashDetail)}
                     onClick={() => void deleteTrash({id:route.note!,
                       title:selectedTrashDetail?.title ?? selectedSummary?.title ?? selectedTrashDraft?.title ?? "",
                       version:selectedTrashDetail?.version ?? selectedSummary?.version ?? selectedTrashDraft?.trash_version ?? selectedTrashDraft?.version ?? ""})}>
                     {t("workspace.permanentlyDelete")}
-                  </button>}
+                  </button>
                   {mayRemoveOfflineDraft && <button className="native-button" disabled={saving}
                     onClick={removeOfflineTrashDraft}>{t("workspace.removeBrowserDraft")}</button>}
                 </div>
@@ -3302,6 +3357,10 @@ export function Workspace({
                   {unresolvedRecoveryLinks && <p>{t("workspace.someAttachmentLinksUnresolvedEditLinksOrSelect")}</p>}
                   <button className="native-button" disabled={saving || composing || attachmentsBlocked || unresolvedRecoveryLinks || !editing}
                     onClick={() => {
+                      if (draft.sync_issue === "safe") {
+                        void recheckHeldDraft(true);
+                        return;
+                      }
                       if (!route.compose && !dirty) {
                         changeActiveDraft(source => ({...source, resume_paused:false}));
                         return;

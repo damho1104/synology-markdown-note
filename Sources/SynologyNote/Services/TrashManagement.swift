@@ -99,8 +99,9 @@ extension LibraryStore {
         }
         let attempt = try await repo.syncAttempts().first { $0.note.id == id }
         guard account == accountGeneration else { throw NoteStationError.connectionChanged }
+        let expectedHoldID = mode == .heldLocal ? syncHolds[id]?.id : nil
         if mode == .heldLocal {
-            guard syncHolds[id] != nil else { throw RepositoryError(message: appText("Review pending changes first.")) }
+            guard expectedHoldID != nil else { throw RepositoryError(message: appText("Review pending changes first.")) }
         } else {
             guard note.isTrashed else {
                 throw RepositoryError(message: appText("Only notes in the Trash can be permanently deleted."))
@@ -111,7 +112,7 @@ extension LibraryStore {
         do {
             let unused: [NoteAttachment]
             if mode == .trash, let remoteID = note.remoteID {
-                guard let client, isConnected, let version = note.listedVersion ?? note.serverVersion else {
+                guard let client, isConnected, let version = note.serverVersion ?? note.listedVersion else {
                     throw TrashDeletionError.nasUnverified
                 }
                 do {
@@ -129,7 +130,8 @@ extension LibraryStore {
                 unused = try await repo.purgeConfirmedTrash(noteID: id, remoteID: remoteID, revision: note.revision)
             } else {
                 unused = try await repo.purgeLocalDraft(noteID: id, revision: note.revision,
-                                                        allowUnverifiedTrash: mode == .unverifiedLocalTrash)
+                                                        allowUnverifiedTrash: mode == .unverifiedLocalTrash,
+                                                        expectedHoldID: expectedHoldID)
             }
             if let attempt { await transport?.finish(operationID: attempt.operation.id) }
             for file in unused {

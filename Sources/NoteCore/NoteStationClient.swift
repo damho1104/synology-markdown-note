@@ -441,30 +441,53 @@ public actor NoteStationClient {
         guard capabilities.supportsWrites else { throw NoteStationError.writeContractUnvalidated }
         try requireIdentifier(noteID, name: "noteID")
         let attempt = generation
-        let listed = try await notes()
-        try requireValidationConnection(attempt)
-        guard let current = listed.first(where: { $0.id == noteID }) else { throw SyncError.trashUncertain }
-        guard current.isTrashed else { throw NoteStationError.invalidArgument(coreText("Only notes in the Trash can be permanently deleted")) }
-        guard current.version == baseVersion else { throw NoteStationError.versionConflict }
+        // A retry can confirm a deletion whose original readback failed. A
+        // paginated list can omit a live note during concurrent list changes.
+        guard let current = try await permanentDeleteTarget(noteID: noteID, generation: attempt) else {
+            summaries.removeValue(forKey: noteID)
+            return
+        }
+        guard try flag(current, "recycle") == true else {
+            throw NoteStationError.invalidArgument(coreText("Only notes in the Trash can be permanently deleted"))
+        }
+        guard try string(current, "ver") == baseVersion else { throw NoteStationError.versionConflict }
+        // The v3 delete request has no documented atomic version precondition.
         do {
             _ = try await request(api: Self.noteAPI, method: "delete", cap: 3, minimum: 3,
                 params: ["object_id": noteID, "recycle": false], allowsEmptyData: true)
         } catch {
             if let failure = error as? NoteStationError {
                 switch failure {
-                case .api, .permissionDenied, .sessionExpired, .authenticationFailed, .notConnected, .invalidArgument: throw failure
+                case .api, .permissionDenied, .sessionExpired, .authenticationFailed, .notConnected, .invalidArgument:
+                    throw failure
                 default: break
                 }
             }
-            guard !(try await notes()).contains(where: { $0.id == noteID }) else { throw error }
-            try requireValidationConnection(attempt)
+            guard try await permanentDeleteTarget(noteID: noteID, generation: attempt) == nil else { throw error }
             summaries.removeValue(forKey: noteID)
             return
         }
-        let remaining = try await notes()
-        try requireValidationConnection(attempt)
-        guard !remaining.contains(where: { $0.id == noteID }) else { throw NoteStationError.invalidResponse }
+        guard try await permanentDeleteTarget(noteID: noteID, generation: attempt) == nil else {
+            throw NoteStationError.invalidResponse
+        }
         summaries.removeValue(forKey: noteID)
+    }
+
+    private func permanentDeleteTarget(noteID: String, generation: UUID) async throws -> [String: Any]? {
+        try requireValidationConnection(generation)
+        do {
+            let row = try await request(api: Self.noteAPI, method: "get", cap: 3, minimum: 3,
+                                        params: ["object_id": noteID], acceptsBatchResults: false)
+            try requireValidationConnection(generation)
+            // Some versions omit object_id on get. If sent, it must match.
+            if row["object_id"] != nil, try string(row, "object_id") != noteID { throw NoteStationError.invalidResponse }
+            return row
+        } catch NoteStationError.api(code: 1054) {
+            // The official client calls 1054 note_not_exist. In particular,
+            // 1033 (drive_get_failed) also covers inaccessible notes.
+            try requireValidationConnection(generation)
+            return nil
+        }
     }
 
     /// Completes every page and the shortcut read before publishing a new metadata snapshot.
@@ -874,12 +897,13 @@ public actor NoteStationClient {
         return (info, version)
     }
 
-    private func request(api: String, method: String, cap: Int, minimum: Int, params: [String: Any] = [:], allowsEmptyData: Bool = false) async throws -> [String: Any] {
+    private func request(api: String, method: String, cap: Int, minimum: Int, params: [String: Any] = [:],
+                         allowsEmptyData: Bool = false, acceptsBatchResults: Bool = true) async throws -> [String: Any] {
         guard let sid else { throw NoteStationError.notConnected }
         let info = try supported(api, cap: cap, minimum: minimum)
         let req = try makeRequest(api: api, method: method, version: info.version, info: info.info, params: params, sid: sid)
         let (bytes, _) = try await send(req, generation: generation)
-        return try responseData(bytes, allowsEmptyData: allowsEmptyData)
+        return try responseData(bytes, allowsEmptyData: allowsEmptyData, acceptsBatchResults: acceptsBatchResults)
     }
 
     private func list(api: String, cap: Int, minimum: Int, key: String, identity: String, params: [String: Any] = [:]) async throws -> [[String: Any]] {
@@ -993,7 +1017,8 @@ public actor NoteStationClient {
         } catch { throw NoteStationError.transport(code: URLError.unknown.rawValue) }
     }
 
-    private func responseData(_ bytes: Data, authentication: Bool = false, allowsEmptyData: Bool = false) throws -> [String: Any] {
+    private func responseData(_ bytes: Data, authentication: Bool = false, allowsEmptyData: Bool = false,
+                              acceptsBatchResults: Bool = true) throws -> [String: Any] {
         guard let envelope = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
               let success = envelope["success"] as? Bool else { throw NoteStationError.invalidResponse }
         if !success {
@@ -1003,6 +1028,7 @@ public actor NoteStationClient {
         if allowsEmptyData && (envelope["data"] == nil || envelope["data"] is NSNull) { return [:] }
         guard let data = envelope["data"] as? [String: Any] else { throw NoteStationError.invalidResponse }
         if let results = data["result"] as? [[String: Any]] {
+            guard acceptsBatchResults else { throw NoteStationError.invalidResponse }
             for result in results where result["success"] as? Bool == false {
                 guard let error = result["error"] as? [String: Any], let code = error["code"] as? Int else { throw NoteStationError.invalidResponse }
                 throw apiError(code, authentication: authentication)

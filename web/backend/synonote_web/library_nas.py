@@ -299,13 +299,15 @@ class LibraryNasOperations:
             if delay:
                 time.sleep(delay)
             try:
-                rows = self._list(client, base, login, NOTE, "notes", 3)
+                self._call(client, base, login, NOTE, "get", 3, 2, {"object_id": note_id})
             except NasError as exc:
+                # The official client maps 1054 to note_not_exist. The
+                # exact-ID read can distinguish this from permission errors
+                # and from entries skipped by a changing paginated list.
+                if exc.request_rejected and exc.diagnostic.get("nas_code") == 1054:
+                    return
                 if exc.code not in {"NAS_UNAVAILABLE", "NAS_API_ERROR", "REMOTE_CHANGED"}:
                     raise
-                continue
-            if all(row["object_id"] != note_id for row in rows):
-                return
         raise NasError("WRITE_UNCERTAIN")
 
     def apply_library_action(self, base: str, login: NasLogin, plan: LibraryPlan) -> None:

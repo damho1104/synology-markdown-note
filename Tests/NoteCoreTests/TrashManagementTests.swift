@@ -115,6 +115,7 @@ import Testing
         let store = try makeStore(f)
         var missing = NoteRecord(notebookID: "book", markdown: "missing")
         missing.remoteID = "inaccessible"; missing.serverVersion = "v0"; missing.isTrashed = true
+        f.server.rejectReads(for: "inaccessible")
         let unresolved = try await store.repository.save(missing)
         var draft = NoteRecord(notebookID: "book", markdown: "local trash"); draft.isTrashed = true
         let local = try await store.repository.save(draft)
@@ -195,6 +196,77 @@ import Testing
         #expect(try await store.repository.note(id: saved.id)?.isTrashed == true)
         #expect(try await f.client.notes().contains { $0.id == local.remoteID && !$0.isTrashed })
         #expect(f.server.deleteCount() == 0)
+    }
+
+    @Test func retryConfirmsAnAlreadyDeletedNoteByIDWithoutSendingDeleteAgain() async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let store = try makeStore(f)
+        defer { store.uploadTask?.cancel(); store.uploadLoop?.cancel() }
+        var draft = NoteRecord(notebookID: "book", markdown: "trashed"); draft.isTrashed = true
+        let saved = try await store.repository.save(draft)
+        await store.pushPendingUploads()
+        f.server.failNextDeleteReadback()
+        let first = try await store.emptyTrash(noteIDs: [saved.id])
+        #expect(first.deleted == 0)
+        #expect(first.remaining == 1)
+        #expect(try await store.repository.note(id: saved.id) != nil)
+        let second = try await store.emptyTrash(noteIDs: [saved.id])
+        #expect(second.deleted == 1)
+        #expect(second.remaining == 0)
+        #expect(try await store.repository.note(id: saved.id) == nil)
+        #expect(f.server.deleteCount() == 1)
+    }
+
+    @Test func newerListingDoesNotAuthorizeDeletingAnUnreviewedBodyVersion() async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let store = try makeStore(f)
+        defer { store.uploadTask?.cancel(); store.uploadLoop?.cancel() }
+        var draft = NoteRecord(notebookID: "book", markdown: "trashed"); draft.isTrashed = true
+        let saved = try await store.repository.save(draft)
+        await store.pushPendingUploads()
+        var note = try #require(try await store.repository.note(id: saved.id))
+        let id = try #require(note.remoteID)
+        f.server.addExternalAttachment(to: id)
+        let remote = try await f.client.fetch(noteID: id)
+        note.listedVersion = remote.summary.version
+        try await store.repository.observeRemote(note)
+        await #expect(throws: NoteStationError.versionConflict) {
+            try await store.permanentlyDelete(noteID: saved.id)
+        }
+        #expect(f.server.deleteCount() == 0)
+        #expect(try await store.repository.note(id: saved.id) != nil)
+    }
+
+    @Test func staleHoldCannotDeleteDraftWhoseUploadReturnedToPending() async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let store = try makeStore(f)
+        defer { store.uploadTask?.cancel(); store.uploadLoop?.cancel() }
+        let saved = try await store.repository.save(NoteRecord(notebookID: "book", markdown: "preserve"))
+        try await store.repository.fail(noteID: saved.id, message: "temporary error")
+        try await store.reload()
+        let session = try #require(await store.session(for: saved.id))
+        #expect(store.canDeleteHeldLocalDraft(session))
+        try await store.repository.restoreRetryableAfterNotApplied(noteID: saved.id)
+        await #expect(throws: RepositoryError.self) {
+            try await store.deleteHeldLocalDraft(noteID: saved.id)
+        }
+        #expect(try await store.repository.note(id: saved.id) != nil)
+        #expect(try await store.repository.pendingOperations().first?.state == .pending)
+    }
+
+    @Test func nestedMissingErrorCannotConfirmTheExactTargetIsGone() async throws {
+        let f = try await ProductionFixture.make(); defer { f.close() }
+        let store = try makeStore(f)
+        defer { store.uploadTask?.cancel(); store.uploadLoop?.cancel() }
+        var draft = NoteRecord(notebookID: "book", markdown: "keep me"); draft.isTrashed = true
+        let saved = try await store.repository.save(draft)
+        await store.pushPendingUploads()
+        f.server.keepNoteWithNestedMissingReadback()
+        await #expect(throws: NoteStationError.invalidResponse) {
+            try await store.permanentlyDelete(noteID: saved.id)
+        }
+        #expect(try await store.repository.note(id: saved.id) != nil)
+        #expect(try await f.client.notes().count == 1)
     }
 
     private func makeStore(_ f: ProductionFixture) throws -> LibraryStore {

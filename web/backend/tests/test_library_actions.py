@@ -66,7 +66,8 @@ class MockStation:
             if api == NOTE and method == "get":
                 note = next((row for row in notes if row["object_id"] == params["object_id"]), None)
                 if note is None:
-                    return httpx.Response(200, json={"success": False, "error": {"code": 1033}})
+                    code = 1054 if params["object_id"] in self.permanently_deleted else 1033
+                    return httpx.Response(200, json={"success": False, "error": {"code": code}})
                 data = deepcopy(note)
                 if self.omit_tag:
                     data.pop("tag", None)
@@ -207,6 +208,9 @@ def test_permanent_trash_delete_requires_readback(harness, delete_trashed_note, 
     [(api, method, params, form)] = station.mutations
     assert (api, method, params) == (NOTE, "delete", {"object_id": "note1", "recycle": False})
     assert form["version"] == "3"
+    readback_calls = station.calls[station.calls.index((NOTE, "delete")) + 1:]
+    assert readback_calls.count((NOTE, "get")) == 1
+    assert (NOTE, "list") not in readback_calls
     assert station.permanently_deleted == {"note1"} and not store.pending_writes(OWNER)
     again = delete_trashed_note()
     assert again.status_code == 404 and again.json() == {"detail": "NOTE_NOT_FOUND"}
@@ -374,19 +378,57 @@ def test_permanent_trash_delete_requires_session_origin_and_csrf(harness, delete
     assert not station.mutations and not store.pending_writes(OWNER)
 
 
-def test_permanent_trash_delete_rejects_incomplete_absence_readback(harness, delete_trashed_note, monkeypatch):
+def test_permanent_trash_delete_does_not_skip_target_when_list_pages_shift(
+        harness, delete_trashed_note, monkeypatch):
     station, store, _, _ = harness
     station.note["recycle"] = True
+    station.fail = "lost"
+    station.corrupt = lambda remote: remote.permanently_deleted.clear()
     original = station.handler
 
-    def incomplete_page(request):
-        if station.permanently_deleted and "method=list" in request.content.decode():
-            return station.ok({"total": 1, "offset": 0, "notes": []})
+    def shifted_pages(request):
+        form = parse_qs(request.content.decode())
+        if station.mutations and form["api"] == [NOTE] and form["method"] == ["list"]:
+            offset = int(form["offset"][0])
+            # Between pages the target moves from index 1 to index 0.
+            # The reported total is stable and the returned IDs are distinct.
+            rows = [dict(station.note, object_id="first"), station.note] if offset == 0 else [
+                station.note, dict(station.note, object_id="last")]
+            return station.ok({"total": 2, "offset": offset, "notes": rows[offset:offset + 1]})
         return original(request)
 
-    monkeypatch.setattr(station, "handler", incomplete_page)
+    monkeypatch.setattr(station, "handler", shifted_pages)
     response = delete_trashed_note()
-    assert response.status_code == 409 and response.json() == {"error": "WRITE_UNCERTAIN"}
+    assert response.status_code == 409 and response.json() == {"error": "WRITE_UNCERTAIN"}, response.text
+    assert not station.permanently_deleted and len(station.mutations) == 1
+    assert store.pending_writes(OWNER)[0]["status"] == "uncertain"
+
+
+@pytest.mark.parametrize("payload", [
+    {"success": False, "error": {"code": 1033}},
+    {"success": False, "error": {"code": 1008}},
+    {"success": False, "error": {"code": 1048}},
+    {"success": True, "data": {"result": [
+        {"object_id": "other-note", "success": False, "error": {"code": 1054}},
+    ]}},
+], ids=["drive-get-failed", "missing-object-1008", "missing-object-1048", "unrelated-result"])
+def test_lost_trash_delete_receipt_requires_note_specific_absence(
+        harness, delete_trashed_note, monkeypatch, payload):
+    station, store, _, _ = harness
+    station.note["recycle"] = True
+    station.fail = "lost"
+    original = station.handler
+
+    def ambiguous_get(request):
+        form = parse_qs(request.content.decode())
+        if station.mutations and form["api"] == [NOTE] and form["method"] == ["get"]:
+            assert json.loads(form["object_id"][0]) == "note1"
+            return httpx.Response(200, json=payload)
+        return original(request)
+
+    monkeypatch.setattr(station, "handler", ambiguous_get)
+    response = delete_trashed_note()
+    assert response.status_code == 409 and response.json() == {"error": "WRITE_UNCERTAIN"}, response.text
     assert len(station.mutations) == 1
     assert store.pending_writes(OWNER)[0]["status"] == "uncertain"
 

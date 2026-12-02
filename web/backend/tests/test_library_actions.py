@@ -213,8 +213,82 @@ def test_permanent_trash_delete_requires_readback(harness, delete_trashed_note, 
     assert (NOTE, "list") not in readback_calls
     assert station.permanently_deleted == {"note1"} and not store.pending_writes(OWNER)
     again = delete_trashed_note()
-    assert again.status_code == 404 and again.json() == {"detail": "NOTE_NOT_FOUND"}
+    assert again.status_code == 200 and again.json() == {"deleted": False, "local_only": True}
     assert len(station.mutations) == 1
+
+
+@pytest.mark.parametrize("already_deleted", [False, True])
+def test_missing_trash_note_authorizes_browser_cleanup_without_sending_nas_delete(
+        harness, delete_trashed_note, already_deleted):
+    station, store, _, _ = harness
+    if already_deleted:
+        station.permanently_deleted.add("missing")
+
+    response = delete_trashed_note("missing", version=None)
+
+    assert response.status_code == 200
+    assert response.json() == {"deleted": False, "local_only": True}
+    assert (NOTE, "get") in station.calls
+    assert not station.mutations and not store.pending_writes(OWNER)
+
+
+@pytest.mark.parametrize("case", ["incomplete_list", "nested_missing", "listed_changed"])
+def test_trash_preflight_cannot_authorize_browser_cleanup_on_ambiguous_absence(
+        harness, delete_trashed_note, monkeypatch, case):
+    station, store, _, _ = harness
+    station.note["recycle"] = True
+    original = station.handler
+
+    def ambiguous(request):
+        form = parse_qs(request.content.decode())
+        if form["api"] == [NOTE] and form["method"] == ["list"]:
+            return station.ok({"total": int(case == "incomplete_list"), "offset": 0, "notes": []})
+        if form["api"] == [NOTE] and form["method"] == ["get"]:
+            if case == "nested_missing":
+                return station.ok({"result": [{"object_id": "other-note", "success": False, "error": {"code": 1054}}]})
+        return original(request)
+
+    monkeypatch.setattr(station, "handler", ambiguous)
+    response = delete_trashed_note()
+
+    if case == "listed_changed":
+        assert response.status_code == 409 and response.json() == {"error": "REMOTE_CHANGED"}
+    else:
+        assert response.status_code == 503 and response.json() == {"detail": "TRASH_STATUS_UNAVAILABLE"}
+    assert not station.mutations and not store.pending_writes(OWNER)
+
+
+@pytest.mark.parametrize("after_delete", [False, True])
+def test_shifting_trash_list_pages_never_count_1033_as_a_nas_delete(
+        harness, delete_trashed_note, monkeypatch, after_delete):
+    station, store, _, _ = harness
+    station.note["recycle"] = True
+    if after_delete:
+        station.corrupt = lambda remote: remote.permanently_deleted.clear()
+    original = station.handler
+
+    def shifted(request):
+        form = parse_qs(request.content.decode())
+        if form["api"] == [NOTE] and (not after_delete or station.mutations):
+            if form["method"] == ["get"]:
+                return httpx.Response(200, json={"success": False, "error": {"code": 1033}})
+            if form["method"] == ["list"]:
+                offset = int(form["offset"][0])
+                rows = [dict(station.note, object_id="first"), station.note] if offset == 0 else [
+                    station.note, dict(station.note, object_id="last")]
+                return station.ok({"total": 2, "offset": offset, "notes": rows[offset:offset + 1]})
+        return original(request)
+
+    monkeypatch.setattr(station, "handler", shifted)
+    response = delete_trashed_note()
+
+    if after_delete:
+        assert response.status_code == 409 and response.json() == {"error": "WRITE_UNCERTAIN"}
+        assert len(station.mutations) == 1 and store.pending_writes(OWNER)[0]["status"] == "uncertain"
+    else:
+        assert response.status_code == 200 and response.json() == {"deleted": False, "local_only": True}
+        assert not station.mutations and not store.pending_writes(OWNER)
+    assert not station.permanently_deleted
 
 
 @pytest.mark.parametrize(("recycle", "status", "payload"), [

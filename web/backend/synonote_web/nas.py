@@ -478,7 +478,7 @@ class NasClient(LibraryNasOperations):
     @classmethod
     def _list(cls, client: httpx.Client, base: str, login: NasLogin,
               api: str, key: str, cap: int, identity: str = "object_id", *,
-              params: dict | None = None) -> list[dict]:
+              params: dict | None = None, single_page: bool = False) -> list[dict]:
         path, version, as_json = cls._info(client, base, api, cap, min(cap, 2), login)
         rows: list[dict] = []
         seen: set[str] = set()
@@ -506,6 +506,8 @@ class NasClient(LibraryNasOperations):
             seen.update(ids)
             if len(rows) == total:
                 return rows
+            if single_page:
+                raise NasError("NAS_API_ERROR", diagnostic={"api": api, "method": "list", "reason": "MULTIPLE_LIST_PAGES"})
 
     @staticmethod
     def _note(row: dict, note_id: str) -> dict:

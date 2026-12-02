@@ -436,17 +436,29 @@ public actor NoteStationClient {
                               cap: 3, minimum: 3, params: params, allowsEmptyData: true)
     }
 
+    public enum PermanentDeletionOutcome {
+        case deletedOnNAS, alreadyAbsent, unavailableOnNAS
+    }
+
     /// Official deleteNoteAsync: v3 delete, recycle=false means permanent.
-    public func permanentlyDeleteNote(noteID: String, baseVersion: String) async throws {
+    @discardableResult
+    public func permanentlyDeleteNote(noteID: String, baseVersion: String?) async throws -> PermanentDeletionOutcome {
         guard capabilities.supportsWrites else { throw NoteStationError.writeContractUnvalidated }
         try requireIdentifier(noteID, name: "noteID")
         let attempt = generation
-        // A retry can confirm a deletion whose original readback failed. A
-        // paginated list can omit a live note during concurrent list changes.
-        guard let current = try await permanentDeleteTarget(noteID: noteID, generation: attempt) else {
+        let target: [String: Any]?
+        do {
+            target = try await permanentDeleteTarget(noteID: noteID, generation: attempt)
+        } catch NoteStationError.api(code: 1033) {
+            try requireValidationConnection(attempt)
             summaries.removeValue(forKey: noteID)
-            return
+            return .unavailableOnNAS
         }
+        guard let current = target else {
+            summaries.removeValue(forKey: noteID)
+            return .alreadyAbsent
+        }
+        guard let baseVersion else { throw SyncError.trashUncertain }
         guard try string(current, "ver") == baseVersion else { throw NoteStationError.versionConflict }
         let isTrashed: Bool
         if let recycle = try flag(current, "recycle") {
@@ -477,20 +489,29 @@ public actor NoteStationClient {
             }
             guard try await permanentDeleteTarget(noteID: noteID, generation: attempt) == nil else { throw error }
             summaries.removeValue(forKey: noteID)
-            return
+            return .deletedOnNAS
         }
         do {
             guard try await permanentDeleteTarget(noteID: noteID, generation: attempt) == nil else {
                 throw NoteStationError.invalidResponse
             }
         } catch NoteStationError.api(code: 1033) {
-            // Some NAS versions return "unavailable" after acknowledged deletion.
-            // This only confirms removal together with a full list that omits the ID.
-            let listed = try await notes()
-            try requireValidationConnection(attempt)
-            guard !listed.contains(where: { $0.id == noteID }) else { throw NoteStationError.invalidResponse }
+            // Acknowledgement and absence from a single complete list response
+            // also cover servers that return 1033 after a successful delete.
+            guard try await trashMissingFromSinglePage(noteID: noteID, generation: attempt) else {
+                throw NoteStationError.invalidResponse
+            }
         }
         summaries.removeValue(forKey: noteID)
+        return .deletedOnNAS
+    }
+
+    private func trashMissingFromSinglePage(noteID: String, generation: UUID) async throws -> Bool {
+        // A stable total does not prevent a row moving between offset pages.
+        let rows = try await list(api: Self.noteAPI, cap: 3, minimum: 2, key: "notes",
+                                  identity: "object_id", singlePage: true)
+        try requireValidationConnection(generation)
+        return !rows.contains { $0["object_id"] as? String == noteID }
     }
 
     private func permanentDeleteTarget(noteID: String, generation: UUID) async throws -> [String: Any]? {
@@ -926,7 +947,8 @@ public actor NoteStationClient {
         return try responseData(bytes, allowsEmptyData: allowsEmptyData, acceptsBatchResults: acceptsBatchResults)
     }
 
-    private func list(api: String, cap: Int, minimum: Int, key: String, identity: String, params: [String: Any] = [:]) async throws -> [[String: Any]] {
+    private func list(api: String, cap: Int, minimum: Int, key: String, identity: String,
+                      params: [String: Any] = [:], singlePage: Bool = false) async throws -> [[String: Any]] {
         var result: [[String: Any]] = []
         var seen = Set<String>()
         var expectedTotal: Int?
@@ -949,7 +971,7 @@ public actor NoteStationClient {
             }
             result.append(contentsOf: rows)
             if result.count == total { return result }
-            guard !rows.isEmpty else { throw NoteStationError.invalidResponse }
+            guard !singlePage, !rows.isEmpty else { throw NoteStationError.invalidResponse }
         }
     }
 

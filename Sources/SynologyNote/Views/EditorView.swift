@@ -8,6 +8,7 @@ struct EditorView: View {
     @Binding var inspector: Bool
     var insertNoteLinkRequest = 0
     var showsSyncResolution = false
+    var showsTrashActions = false
     @State private var position = EditorPosition()
     @State private var previewLine: Int?
     @State private var comparing = false
@@ -63,9 +64,11 @@ struct EditorView: View {
                 HStack {
                     Label(appText("This note is in the Trash"), systemImage: "trash"); Spacer()
                     Button(appText("Restore")) { library.toggleTrash(session) }
-                    Button(appText("Delete Permanently…"), role: .destructive) { library.promptPermanentlyDelete(session) }
-                        .disabled(!library.canPermanentlyDelete(session.note))
-                        .help(appText("Permanently delete this note from the Trash."))
+                    if showsTrashActions {
+                        Button(appText("Delete Permanently…"), role: .destructive) { library.promptPermanentlyDelete(session) }
+                            .disabled(!library.canPermanentlyDelete(session.note))
+                            .help(appText("Permanently delete this note from the Trash."))
+                    }
                 }.padding(12).background(.quaternary)
             }
             if showsSyncResolution, let hold = library.syncHolds[session.id], hold.state != .conflict {
@@ -110,12 +113,6 @@ struct EditorView: View {
                     Task { await library.retryHeldUpload(noteID: session.id) }
                 }
                 .disabled(!library.canRetryHeldUpload)
-            }
-            if library.canDeleteHeldLocalDraft(session) {
-                Button(appText("Cancel Sync and Delete from This Mac…"), role: .destructive) {
-                    library.promptDeleteHeldLocalDraft(session)
-                }
-                .disabled(!library.canStartTrashDeletion)
             }
         }
         .padding(12)
@@ -166,7 +163,7 @@ struct EditorView: View {
                     Button(appText("Add Attachments…")) { library.pickAttachment(for: session) }.disabled(session.note.mode == .locked || session.note.isTrashed)
                     Divider()
                     Button(session.note.isTrashed ? appText("Restore") : appText("Move to Trash")) { library.toggleTrash(session) }
-                    if session.note.isTrashed {
+                    if showsTrashActions && session.note.isTrashed {
                         Button(appText("Delete Permanently…"), role: .destructive) { library.promptPermanentlyDelete(session) }.disabled(!library.canPermanentlyDelete(session.note))
                     }
                 } label: { IconButtonLabel(title: appText("Note Actions"), systemImage: "ellipsis") }

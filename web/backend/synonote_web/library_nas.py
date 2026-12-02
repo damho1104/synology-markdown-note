@@ -110,7 +110,7 @@ class LibraryNasOperations:
         return frozenset(row["object_id"] for row in rows
                          if row["parent_id"] == notebook_id and not row["recycle"])
 
-    def _preflight_trash_delete(self, client, base, login, command) -> LibraryPlan:
+    def _preflight_trash_delete(self, client, base, login, command) -> LibraryPlan | None:
         from .nas import NasError
 
         note_id = command["id"]
@@ -118,7 +118,11 @@ class LibraryNasOperations:
             rows = self._list(client, base, login, NOTE, "notes", 3)
             before = next((row for row in rows if row["object_id"] == note_id), None)
             if before is None:
-                raise LibraryPreflightError("NOTE_NOT_FOUND", 404)
+                # Absence in a paginated list alone cannot authorize cleanup.
+                self._call(client, base, login, NOTE, "get", 3, 3, {"object_id": note_id})
+                raise NasError("REMOTE_CHANGED")
+            if command["version"] is None:
+                raise LibraryPreflightError("INVALID_NOTE_VERSION", 422)
             _require(type(before.get("recycle")) in (bool, int) and before["recycle"] in (0, 1)
                      and type(before.get("ver")) in (str, int) and bool(str(before["ver"])))
             _require(bool(before["recycle"]), "REMOTE_CHANGED")
@@ -131,17 +135,24 @@ class LibraryNasOperations:
             _require(detail["trashed"] and detail["version"] == version, "REMOTE_CHANGED")
             _require(not detail["locked"] and not detail.get("write_in_progress"), "DOCUMENT_READ_ONLY")
         except NasError as exc:
+            if (exc.request_rejected and exc.diagnostic.get("api") == NOTE
+                    and exc.diagnostic.get("method") == "get"):
+                code = exc.diagnostic.get("nas_code")
+                if code in {1033, 1054}:
+                    # The caller can remove a browser copy without a NAS write.
+                    return None
             if exc.code in {"NAS_UNAVAILABLE", "NAS_API_ERROR"}:
                 raise LibraryPreflightError("TRASH_STATUS_UNAVAILABLE", 503) from exc
             raise
         return LibraryPlan(base, command, NOTE, "delete", routing,
                            {"object_id": note_id, "recycle": False}, before, {})
 
-    def preflight_library_action(self, base: str, login: NasLogin, command: dict) -> LibraryPlan:
+    def preflight_library_action(self, base: str, login: NasLogin, command: dict) -> LibraryPlan | None:
         """Read and prepare an already validated library_api.LibraryActionInput.
 
         All discovery is completed here, before the mutation boundary. Plans are
         request-local, contain no SID, and are never persisted or browser-visible.
+        A missing plan authorizes browser-only cleanup of a Trash item.
         """
         from .nas import validate_url
         base = validate_url(base)
@@ -292,6 +303,18 @@ class LibraryNasOperations:
                 return
         _require(False)
 
+    def _trash_missing_from_single_page(self, client, base, login, note_id):
+        from .nas import NasError
+
+        # Rows can shift between offset pages without changing the total.
+        try:
+            rows = self._list(client, base, login, NOTE, "notes", 3, single_page=True)
+        except NasError as exc:
+            if exc.code not in {"NAS_UNAVAILABLE", "NAS_API_ERROR", "REMOTE_CHANGED"}:
+                raise
+            return False
+        return all(row["object_id"] != note_id for row in rows)
+
     def _verify_trash_delete(self, client, base, login, note_id, *, acknowledged):
         from .nas import NasError
 
@@ -306,18 +329,9 @@ class LibraryNasOperations:
                 # and from entries skipped by a changing paginated list.
                 if exc.request_rejected and exc.diagnostic.get("nas_code") == 1054:
                     return
-                if acknowledged and exc.request_rejected and exc.diagnostic.get("nas_code") == 1033:
-                    # This NAS can report "unavailable" after a successful
-                    # delete. It also reports 1033 for permission failures.
-                    # Require the receipt and an independent list read.
-                    try:
-                        rows = self._list(client, base, login, NOTE, "notes", 3)
-                    except NasError as list_error:
-                        if list_error.code not in {"NAS_UNAVAILABLE", "NAS_API_ERROR", "REMOTE_CHANGED"}:
-                            raise
-                    else:
-                        if all(row["object_id"] != note_id for row in rows):
-                            return
+                if (acknowledged and exc.request_rejected and exc.diagnostic.get("nas_code") == 1033
+                        and self._trash_missing_from_single_page(client, base, login, note_id)):
+                    return
                 if exc.code not in {"NAS_UNAVAILABLE", "NAS_API_ERROR", "REMOTE_CHANGED"}:
                     raise
         raise NasError("WRITE_UNCERTAIN")

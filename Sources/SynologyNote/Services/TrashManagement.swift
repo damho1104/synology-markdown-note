@@ -11,7 +11,8 @@ enum TrashDeletionError: LocalizedError {
 }
 
 struct TrashDeletionResult {
-    var deleted = 0
+    var deletedOnNAS = 0
+    var deletedLocally = 0
     var remaining = 0
 }
 
@@ -24,17 +25,7 @@ extension LibraryStore {
         canStartTrashDeletion && note.isTrashed
     }
 
-    func canDeleteHeldLocalDraft(_ session: EditorSession) -> Bool {
-        session.note.remoteID == nil && syncHolds[session.id]?.state == .failed && !notesWithSyncAttempts.contains(session.id)
-    }
-
-    func deleteHeldLocalDraft(noteID: UUID) async throws {
-        try await deleteNotes([noteID]) { [self] in
-            try await deleteLockedNote(noteID, mode: .heldLocal)
-        }
-    }
-
-    func emptyTrash(noteIDs: [UUID]) async throws -> TrashDeletionResult {
+    func emptyTrash(noteIDs: [UUID], confirmedRemoteIDs: [UUID: String]) async throws -> TrashDeletionResult {
         var result = TrashDeletionResult()
         var seen = Set<UUID>()
         let uniqueIDs = noteIDs.filter { seen.insert($0).inserted }
@@ -45,8 +36,10 @@ extension LibraryStore {
                 guard generation == accountGeneration else { throw NoteStationError.connectionChanged }
                 do {
                     guard try await repository.note(id: id)?.isTrashed == true else { continue }
-                    try await deleteLockedNote(id, mode: .trash)
-                    result.deleted += 1
+                    switch try await deleteLockedNote(id, confirmedRemoteID: confirmedRemoteIDs[id]) {
+                    case .nas: result.deletedOnNAS += 1
+                    case .local: result.deletedLocally += 1
+                    }
                 } catch {
                     result.remaining += 1
                 }
@@ -55,18 +48,11 @@ extension LibraryStore {
         return result
     }
 
-    private enum DeletionMode { case trash, heldLocal, unverifiedLocalTrash }
+    private enum DeletionLocation { case nas, local }
 
-    func permanentlyDelete(noteID: UUID, confirmLocalFallback: (() -> Bool)? = nil) async throws {
+    func permanentlyDelete(noteID: UUID, confirmedRemoteID: String?) async throws {
         try await deleteNotes([noteID]) { [self] in
-            let account = accountGeneration
-            do {
-                try await deleteLockedNote(noteID, mode: .trash)
-            } catch TrashDeletionError.nasUnverified {
-                guard let confirmLocalFallback else { throw TrashDeletionError.nasUnverified }
-                guard account == accountGeneration, confirmLocalFallback(), account == accountGeneration else { return }
-                try await deleteLockedNote(noteID, mode: .unverifiedLocalTrash)
-            }
+            _ = try await deleteLockedNote(noteID, confirmedRemoteID: confirmedRemoteID)
         }
     }
 
@@ -87,7 +73,7 @@ extension LibraryStore {
         try await reload()
     }
 
-    private func deleteLockedNote(_ id: UUID, mode: DeletionMode) async throws {
+    private func deleteLockedNote(_ id: UUID, confirmedRemoteID: String?) async throws -> DeletionLocation {
         let account = accountGeneration, connection = connectionGeneration
         let repo = repository, assets = attachments, transport = uploadTransport
         let session = sessions[id]
@@ -99,39 +85,32 @@ extension LibraryStore {
         }
         let attempt = try await repo.syncAttempts().first { $0.note.id == id }
         guard account == accountGeneration else { throw NoteStationError.connectionChanged }
-        let expectedHoldID = mode == .heldLocal ? syncHolds[id]?.id : nil
-        if mode == .heldLocal {
-            guard expectedHoldID != nil else { throw RepositoryError(message: appText("Review pending changes first.")) }
-        } else {
-            guard note.isTrashed else {
-                throw RepositoryError(message: appText("Only notes in the Trash can be permanently deleted."))
-            }
+        guard note.isTrashed else {
+            throw RepositoryError(message: appText("Only notes in the Trash can be permanently deleted."))
         }
+        guard note.remoteID == confirmedRemoteID else { throw NoteStationError.versionConflict }
 
         logEvent(.noteDeleteRequested, noteID: id)
         do {
             let unused: [NoteAttachment]
-            if mode == .trash, let remoteID = note.remoteID {
-                guard let client, isConnected, let version = note.serverVersion ?? note.listedVersion else {
-                    throw TrashDeletionError.nasUnverified
-                }
-                do {
-                    try await client.permanentlyDeleteNote(noteID: remoteID, baseVersion: version)
-                } catch let error as NoteStationError {
-                    switch error {
-                    case .api(code: 1033), .permissionDenied, .notConnected, .sessionExpired, .transport, .http:
-                        throw TrashDeletionError.nasUnverified
-                    default: throw error
-                    }
-                }
+            let location: DeletionLocation
+            if let remoteID = note.remoteID {
+                guard let client, isConnected else { throw NoteStationError.notConnected }
+                let outcome = try await client.permanentlyDeleteNote(noteID: remoteID, baseVersion: note.serverVersion ?? note.listedVersion)
                 guard account == accountGeneration, connection == connectionGeneration, self.client === client else {
                     throw NoteStationError.connectionChanged
                 }
-                unused = try await repo.purgeConfirmedTrash(noteID: id, remoteID: remoteID, revision: note.revision)
+                switch outcome {
+                case .deletedOnNAS, .alreadyAbsent:
+                    unused = try await repo.purgeConfirmedTrash(noteID: id, remoteID: remoteID, revision: note.revision)
+                    location = outcome == .deletedOnNAS ? .nas : .local
+                case .unavailableOnNAS:
+                    unused = try await repo.purgeLocalDraft(noteID: id, revision: note.revision, allowUnverifiedTrash: true)
+                    location = .local
+                }
             } else {
-                unused = try await repo.purgeLocalDraft(noteID: id, revision: note.revision,
-                                                        allowUnverifiedTrash: mode == .unverifiedLocalTrash,
-                                                        expectedHoldID: expectedHoldID)
+                unused = try await repo.purgeLocalDraft(noteID: id, revision: note.revision)
+                location = .local
             }
             if let attempt { await transport?.finish(operationID: attempt.operation.id) }
             for file in unused {
@@ -145,11 +124,17 @@ extension LibraryStore {
                 session.undoManager.removeAllActions()
             }
             sessions.removeValue(forKey: id)
-            logEvent(.noteDeleted, noteID: id)
+            logEvent(.noteDeleted, noteID: id, fields: ["operation": location == .nas ? "nas" : "local"])
+            return location
         } catch {
             logEvent(.noteDeleteFailed, noteID: id, error: error)
-            if case SyncError.trashUncertain = error { throw TrashDeletionError.nasUnverified }
-            throw error
+            switch error {
+            case SyncError.trashUncertain, NoteStationError.api(code: 1033), NoteStationError.permissionDenied,
+                 NoteStationError.notConnected, NoteStationError.sessionExpired, NoteStationError.transport, NoteStationError.http:
+                throw TrashDeletionError.nasUnverified
+            default:
+                throw error
+            }
         }
     }
 
@@ -161,33 +146,19 @@ extension LibraryStore {
     func promptPermanentlyDelete(noteID: UUID, title: String) {
         guard canStartTrashDeletion else { return }
         let account = accountGeneration
-        let remote = summaries.contains { $0.id == noteID && $0.remoteID != nil }
-        let message = appText("This removes the local copy and any pending changes. If the note is in the NAS Trash, it will be removed there and on other devices.")
+        guard let summary = summaries.first(where: { $0.id == noteID && $0.isTrashed }) else { return }
+        let confirmedRemoteID = summary.remoteID
+        let message = confirmedRemoteID != nil
+            ? appText("A verified note in the NAS Trash will be deleted there and on other devices. If the NAS reports the note is missing or unavailable, only the copy on this Mac will be deleted.")
+            : appText("This permanently deletes the local note and its history and cancels pending sync.")
         guard confirmDeletion(title: appText("Permanently delete “%@”?", title),
-                              message: trashConfirmationMessage(message, includesNAS: remote),
+                              message: trashConfirmationMessage(message, includesNAS: confirmedRemoteID != nil),
                               button: appText("Delete Permanently")) else { return }
         Task {
             guard account == accountGeneration else { return }
             do {
-                try await permanentlyDelete(noteID: noteID) {
-                    self.confirmDeletion(title: appText("Delete Only from This Mac?"),
-                                    message: appText("The NAS copy could not be verified and may remain on the NAS. This permanently deletes the local copy and cancels pending sync."),
-                                    button: appText("Delete from This Mac"))
-                }
+                try await permanentlyDelete(noteID: noteID, confirmedRemoteID: confirmedRemoteID)
             } catch { if account == accountGeneration { errorMessage = error.localizedDescription } }
-        }
-    }
-
-    func promptDeleteHeldLocalDraft(_ session: EditorSession) {
-        guard canStartTrashDeletion, canDeleteHeldLocalDraft(session) else { return }
-        let account = accountGeneration
-        guard confirmDeletion(title: appText("Cancel Sync and Delete from This Mac?"),
-                              message: appText("This permanently deletes the local note and its history and cancels pending sync."),
-                              button: appText("Delete from This Mac")) else { return }
-        Task {
-            guard account == accountGeneration else { return }
-            do { try await deleteHeldLocalDraft(noteID: session.id) }
-            catch { if account == accountGeneration { errorMessage = error.localizedDescription } }
         }
     }
 
@@ -196,19 +167,24 @@ extension LibraryStore {
         let account = accountGeneration
         let trash = summaries.filter(\.isTrashed)
         let ids = trash.map(\.id)
-        let message = appText("Attempt to permanently delete %@ notes. Notes that cannot be verified will stay in the Trash.", AppLocalization.number(ids.count))
+        let confirmedRemoteIDs = Dictionary(uniqueKeysWithValues: trash.compactMap { note in
+            note.remoteID.map { (note.id, $0) }
+        })
+        let message = appText("Attempt to permanently delete %@ notes. If the NAS reports a note is missing or unavailable, only the copy on this Mac will be deleted.", AppLocalization.number(ids.count))
         guard !ids.isEmpty,
               confirmDeletion(title: appText("Empty Trash?"),
-                              message: trashConfirmationMessage(message, includesNAS: trash.contains { $0.remoteID != nil }),
+                              message: trashConfirmationMessage(message, includesNAS: !confirmedRemoteIDs.isEmpty),
                               button: appText("Empty Trash")) else { return }
         Task {
             guard account == accountGeneration else { return }
             do {
-                let result = try await emptyTrash(noteIDs: ids)
+                let result = try await emptyTrash(noteIDs: ids, confirmedRemoteIDs: confirmedRemoteIDs)
                 guard account == accountGeneration else { return }
                 let alert = NSAlert()
                 alert.messageText = appText("Empty Trash Results")
-                alert.informativeText = appText("Deleted %@ · Remaining %@", AppLocalization.number(result.deleted), AppLocalization.number(result.remaining))
+                alert.informativeText = appText("Deleted on NAS %@ · Deleted only on this Mac %@ · Remaining %@",
+                                                AppLocalization.number(result.deletedOnNAS), AppLocalization.number(result.deletedLocally),
+                                                AppLocalization.number(result.remaining))
                 alert.runModal()
             } catch { if account == accountGeneration { errorMessage = error.localizedDescription } }
         }

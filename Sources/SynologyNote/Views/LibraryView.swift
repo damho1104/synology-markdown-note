@@ -308,7 +308,7 @@ struct LibraryView: View {
                             .contextMenu {
                                 Button(note.isFavorite ? appText("Remove from Favorites") : appText("Favorites")) { Task { if let target = await library.session(for: note.id, waitForContent: true) { library.toggleFavorite(target) } } }
                                 Button(note.isTrashed ? appText("Restore Note") : appText("Move to Trash")) { Task { if let target = await library.session(for: note.id, waitForContent: true) { library.toggleTrash(target) } } }
-                                if note.isTrashed {
+                                if filter == .trash && note.isTrashed {
                                     Button(appText("Delete Permanently…"), role: .destructive) {
                                         library.promptPermanentlyDelete(noteID: note.id, title: note.title)
                                     }
@@ -353,7 +353,7 @@ struct LibraryView: View {
             HSplitView {
                 Group {
                     if let session { EditorView(session: session, mode: mode, inspector: $inspector, insertNoteLinkRequest: insertNoteLinkRequest,
-                                                showsSyncResolution: filter == .syncHold).id(session.id) }
+                                                showsSyncResolution: filter == .syncHold, showsTrashActions: filter == .trash).id(session.id) }
                     else { ContentUnavailableView(library.profile.server.isEmpty ? appText("Connect to the NAS") : appText("Select a Note"), systemImage: "externaldrive", description: Text(appText("Notes and attachments sync with the NAS automatically."))) }
                 }.frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
                 if inspector, let session {

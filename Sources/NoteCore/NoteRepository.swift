@@ -61,6 +61,7 @@ public actor NoteRepository {
         CREATE TABLE IF NOT EXISTS note_links_indexed (id TEXT PRIMARY KEY);
         CREATE INDEX IF NOT EXISTS note_links_target ON note_links(target_id);
         CREATE TABLE IF NOT EXISTS deleted_notes (local_id TEXT PRIMARY KEY, remote_id TEXT UNIQUE);
+        CREATE TABLE IF NOT EXISTS dismissed_trash (remote_id TEXT PRIMARY KEY, version TEXT NOT NULL);
         CREATE TRIGGER IF NOT EXISTS remove_search_document AFTER DELETE ON notes BEGIN DELETE FROM search_documents WHERE id=OLD.id; END;
         CREATE TRIGGER IF NOT EXISTS remove_note_links AFTER DELETE ON notes BEGIN DELETE FROM note_links WHERE source_id=OLD.id; END;
         CREATE TRIGGER IF NOT EXISTS remove_note_links_indexed AFTER DELETE ON notes BEGIN DELETE FROM note_links_indexed WHERE id=OLD.id; END;
@@ -331,7 +332,9 @@ public actor NoteRepository {
 
     @discardableResult public func mergeRemote(_ remote: NoteRecord, ifUnchangedFrom baseline: NoteRecord? = nil) throws -> NoteRecord {
         guard let remoteID = remote.remoteID else { throw RepositoryError(message: coreText("The server note ID is missing.")) }
-        guard try !isPermanentlyDeleted(remoteID: remoteID) else { throw RepositoryError(message: coreText("This note was permanently deleted.")) }
+        guard try !isPermanentlyDeleted(remoteID: remoteID), try !shouldSkipDismissedTrash(remote, remoteID: remoteID) else {
+            throw RepositoryError(message: coreText("This note was permanently deleted."))
+        }
         if var local = try note(remoteID: remoteID) {
             if let baseline, local.id != baseline.id || local.serverVersion != baseline.serverVersion { return local }
             if local.serverVersion == remote.serverVersion && local.hasRemoteContent { return local }
@@ -376,7 +379,7 @@ public actor NoteRepository {
     /// Listing metadata never advances the version of a body that has not been downloaded.
     public func observeRemote(_ remote: NoteRecord) throws {
         guard let remoteID = remote.remoteID else { throw RepositoryError(message: coreText("The server note ID is missing.")) }
-        if try isPermanentlyDeleted(remoteID: remoteID) { return }
+        if try isPermanentlyDeleted(remoteID: remoteID) || shouldSkipDismissedTrash(remote, remoteID: remoteID) { return }
         if var local = try note(remoteID: remoteID) {
             local.listedVersion = remote.listedVersion ?? remote.serverVersion
             // NAS metadata can provide the original date after an older local cache was created.
@@ -568,35 +571,48 @@ public actor NoteRepository {
         try blobs("SELECT payload FROM notebooks ORDER BY id").map { try decoder.decode(Notebook.self, from: $0) }
     }
 
+    private func shouldSkipDismissedTrash(_ note: NoteRecord, remoteID: String) throws -> Bool {
+        if !note.isTrashed {
+            try execute("DELETE FROM dismissed_trash WHERE remote_id=?", values: [.text(remoteID)])
+            return false
+        }
+        guard let version = note.listedVersion ?? note.serverVersion else { return false }
+        return try !blobs("SELECT CAST(version AS BLOB) FROM dismissed_trash WHERE remote_id=? AND version=?",
+                          strings: [remoteID, version]).isEmpty
+    }
+
     public func isPermanentlyDeleted(remoteID: String) throws -> Bool {
         try !blobs("SELECT CAST(local_id AS BLOB) FROM deleted_notes WHERE remote_id=?", strings: [remoteID]).isEmpty
     }
 
     public func purgeConfirmedTrash(noteID: UUID, remoteID: String, revision: Int? = nil) throws -> [NoteAttachment] {
-        try purgeNote(noteID: noteID, revision: revision, confirmedRemoteID: remoteID, allowUnverifiedTrash: false, expectedHoldID: nil)
+        try purgeNote(noteID: noteID, revision: revision, confirmedRemoteID: remoteID, allowUnverifiedTrash: false)
     }
 
-    public func purgeLocalDraft(noteID: UUID, revision: Int, allowUnverifiedTrash: Bool = false,
-                                expectedHoldID: UUID? = nil) throws -> [NoteAttachment] {
+    public func purgeLocalDraft(noteID: UUID, revision: Int, allowUnverifiedTrash: Bool = false) throws -> [NoteAttachment] {
         try purgeNote(noteID: noteID, revision: revision, confirmedRemoteID: nil,
-                      allowUnverifiedTrash: allowUnverifiedTrash, expectedHoldID: expectedHoldID)
+                      allowUnverifiedTrash: allowUnverifiedTrash)
     }
 
     private func purgeNote(noteID: UUID, revision: Int?, confirmedRemoteID: String?,
-                           allowUnverifiedTrash: Bool, expectedHoldID: UUID?) throws -> [NoteAttachment] {
+                           allowUnverifiedTrash: Bool) throws -> [NoteAttachment] {
         var unused: [NoteAttachment] = []
         try transaction {
             guard let note = try note(id: noteID), revision == nil || note.revision == revision else {
                 throw RepositoryError(message: coreText("Review pending changes first."))
             }
+            guard note.isTrashed else {
+                throw RepositoryError(message: coreText("Only notes in the Trash can be permanently deleted."))
+            }
             let attempt = try blobs("SELECT payload FROM sync_attempts WHERE note_id=?", strings: [noteID.uuidString])
             if let confirmedRemoteID {
-                guard note.isTrashed, note.remoteID == confirmedRemoteID else {
+                guard note.remoteID == confirmedRemoteID else {
                     throw RepositoryError(message: coreText("Only notes in the Trash can be permanently deleted."))
                 }
             } else if allowUnverifiedTrash {
-                guard note.isTrashed else {
-                    throw RepositoryError(message: coreText("Only notes in the Trash can be permanently deleted."))
+                if let remoteID = note.remoteID, let version = note.listedVersion ?? note.serverVersion {
+                    try execute("INSERT OR REPLACE INTO dismissed_trash VALUES (?,?)",
+                                values: [.text(remoteID), .text(version)])
                 }
             } else {
                 let operation = try blobs("SELECT payload FROM operations WHERE note_id=?", strings: [noteID.uuidString])
@@ -604,11 +620,6 @@ public actor NoteRepository {
                 guard note.remoteID == nil, attempt.isEmpty,
                       operation?.state != .uncertain, operation?.state != .conflict else {
                     throw SyncError.trashUncertain
-                }
-                if let expectedHoldID {
-                    guard operation?.id == expectedHoldID, operation?.state == .failed else {
-                        throw RepositoryError(message: coreText("Review pending changes first."))
-                    }
                 }
             }
             let history = try revisions(noteID: noteID)

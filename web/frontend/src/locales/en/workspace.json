@@ -209,6 +209,7 @@
   "emptyTrash": "Empty Trash",
   "emptyTrashConfirm": "Attempt to empty {{0}} items from Trash? Items whose NAS status cannot be verified will stay in Trash. Confirmed deletions cannot be undone.",
   "permanentlyDelete": "Permanently Delete",
+  "trashConcurrentRestoreWarning": "A note restored on another device during deletion may still be permanently deleted by the NAS.",
   "permanentlyDeleteConfirm": "Permanently delete “{{0}}”? This cannot be undone.",
   "trashDeleteResult": "Deleted: {{0}} · Remaining: {{1}}",
   "trashDeleteNotConfirmed": "The NAS did not confirm permanent deletion. Your browser draft was kept.",

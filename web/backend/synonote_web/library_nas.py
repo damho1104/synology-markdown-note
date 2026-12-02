@@ -292,7 +292,7 @@ class LibraryNasOperations:
                 return
         _require(False)
 
-    def _verify_trash_delete(self, client, base, login, note_id):
+    def _verify_trash_delete(self, client, base, login, note_id, *, acknowledged):
         from .nas import NasError
 
         for delay in READBACK_DELAYS:
@@ -306,6 +306,18 @@ class LibraryNasOperations:
                 # and from entries skipped by a changing paginated list.
                 if exc.request_rejected and exc.diagnostic.get("nas_code") == 1054:
                     return
+                if acknowledged and exc.request_rejected and exc.diagnostic.get("nas_code") == 1033:
+                    # This NAS can report "unavailable" after a successful
+                    # delete. It also reports 1033 for permission failures.
+                    # Require the receipt and an independent list read.
+                    try:
+                        rows = self._list(client, base, login, NOTE, "notes", 3)
+                    except NasError as list_error:
+                        if list_error.code not in {"NAS_UNAVAILABLE", "NAS_API_ERROR", "REMOTE_CHANGED"}:
+                            raise
+                    else:
+                        if all(row["object_id"] != note_id for row in rows):
+                            return
                 if exc.code not in {"NAS_UNAVAILABLE", "NAS_API_ERROR", "REMOTE_CHANGED"}:
                     raise
         raise NasError("WRITE_UNCERTAIN")
@@ -319,7 +331,9 @@ class LibraryNasOperations:
                 command = plan.command
                 try:
                     receipt = self._library_send(client, base, login, plan, plan.method, plan.params)
+                    acknowledged = True
                 except NasError as exc:
+                    acknowledged = False
                     if (command["action"] == "permanent_delete"
                             and exc.diagnostic.get("reason") == "API_REJECTED"
                             and exc.diagnostic.get("nas_code") == 1033):
@@ -334,7 +348,7 @@ class LibraryNasOperations:
                 if command["kind"] == "note":
                     note_id = command["id"]
                     if command["action"] == "permanent_delete":
-                        self._verify_trash_delete(client, base, login, note_id)
+                        self._verify_trash_delete(client, base, login, note_id, acknowledged=acknowledged)
                         return
                     version = None
                     if plan.api == NOTE:

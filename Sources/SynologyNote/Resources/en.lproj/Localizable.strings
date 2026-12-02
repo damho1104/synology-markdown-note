@@ -550,3 +550,4 @@
 "Deleted %@ · Remaining %@" = "Deleted %@ · Remaining %@";
 "Only notes in the Trash can be permanently deleted." = "Only notes in the Trash can be permanently deleted.";
 "Permanently delete this note from the Trash." = "Permanently delete this note from the Trash.";
+"A note restored on another device during deletion may still be permanently deleted by the NAS." = "A note restored on another device during deletion may still be permanently deleted by the NAS.";

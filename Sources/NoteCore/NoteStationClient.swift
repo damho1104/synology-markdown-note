@@ -479,8 +479,16 @@ public actor NoteStationClient {
             summaries.removeValue(forKey: noteID)
             return
         }
-        guard try await permanentDeleteTarget(noteID: noteID, generation: attempt) == nil else {
-            throw NoteStationError.invalidResponse
+        do {
+            guard try await permanentDeleteTarget(noteID: noteID, generation: attempt) == nil else {
+                throw NoteStationError.invalidResponse
+            }
+        } catch NoteStationError.api(code: 1033) {
+            // Some NAS versions return "unavailable" after acknowledged deletion.
+            // This only confirms removal together with a full list that omits the ID.
+            let listed = try await notes()
+            try requireValidationConnection(attempt)
+            guard !listed.contains(where: { $0.id == noteID }) else { throw NoteStationError.invalidResponse }
         }
         summaries.removeValue(forKey: noteID)
     }

@@ -229,6 +229,38 @@ def test_permanent_trash_delete_preflight_does_not_send(harness, delete_trashed_
     assert not station.mutations and not store.pending_writes(OWNER)
 
 
+@pytest.mark.parametrize("lost_receipt,still_listed,expected", [
+    (False, False, 200),
+    (True, False, 409),
+    (False, True, 409),
+])
+def test_acknowledged_trash_delete_can_verify_1033(
+        harness, delete_trashed_note, monkeypatch, lost_receipt, still_listed, expected):
+    station, store, _, _ = harness
+    station.note["recycle"] = True
+    if lost_receipt:
+        station.fail = "lost"
+    if still_listed:
+        station.corrupt = lambda remote: remote.permanently_deleted.clear()
+    original = station.handler
+
+    def unavailable_after_delete(request):
+        form = parse_qs(request.content.decode())
+        if station.mutations and form["api"] == [NOTE] and form["method"] == ["get"]:
+            return httpx.Response(200, json={"success": False, "error": {"code": 1033}})
+        return original(request)
+
+    monkeypatch.setattr(station, "handler", unavailable_after_delete)
+    response = delete_trashed_note()
+    assert response.status_code == expected, response.text
+    assert len(station.mutations) == 1
+    if expected == 200:
+        assert response.json() == {"deleted": True} and not store.pending_writes(OWNER)
+    else:
+        assert response.json() == {"error": "WRITE_UNCERTAIN"}
+        assert store.pending_writes(OWNER)[0]["status"] == "uncertain"
+
+
 def test_permanent_trash_delete_read_failure_is_preflight_only(harness, delete_trashed_note, monkeypatch):
     station, store, _, _ = harness
     original = station.handler

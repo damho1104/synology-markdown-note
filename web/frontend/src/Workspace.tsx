@@ -2148,9 +2148,11 @@ export function Workspace({
     const remote = one ? [one] : remoteTrash;
     const locals = bulk ? localTrash : [];
     const total = bulk ? remoteTrash.length + offlineTrash.length + locals.length : 1;
-    if (!total || !window.confirm(one
+    const confirmation = one
       ? t("workspace.permanentlyDeleteConfirm", one.title || t("common.untitled"))
-      : t("workspace.emptyTrashConfirm", total))) return;
+      : t("workspace.emptyTrashConfirm", total);
+    const warning = remote.length ? "\n\n" + t("workspace.trashConcurrentRestoreWarning") : "";
+    if (!total || !window.confirm(confirmation + warning)) return;
     const primaryDrafts = new Map(remote.map(({id}) => {
       const key = draftPrefix + `note:${id}`;
       return [key, JSON.stringify(draftRead(key))];

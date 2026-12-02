@@ -161,8 +161,10 @@ extension LibraryStore {
     func promptPermanentlyDelete(noteID: UUID, title: String) {
         guard canStartTrashDeletion else { return }
         let account = accountGeneration
+        let remote = summaries.contains { $0.id == noteID && $0.remoteID != nil }
+        let message = appText("This removes the local copy and any pending changes. If the note is in the NAS Trash, it will be removed there and on other devices.")
         guard confirmDeletion(title: appText("Permanently delete “%@”?", title),
-                              message: appText("This removes the local copy and any pending changes. If the note is in the NAS Trash, it will be removed there and on other devices."),
+                              message: trashConfirmationMessage(message, includesNAS: remote),
                               button: appText("Delete Permanently")) else { return }
         Task {
             guard account == accountGeneration else { return }
@@ -192,10 +194,12 @@ extension LibraryStore {
     func promptEmptyTrash() {
         guard canStartTrashDeletion else { return }
         let account = accountGeneration
-        let ids = summaries.filter(\.isTrashed).map(\.id)
+        let trash = summaries.filter(\.isTrashed)
+        let ids = trash.map(\.id)
+        let message = appText("Attempt to permanently delete %@ notes. Notes that cannot be verified will stay in the Trash.", AppLocalization.number(ids.count))
         guard !ids.isEmpty,
               confirmDeletion(title: appText("Empty Trash?"),
-                              message: appText("Attempt to permanently delete %@ notes. Notes that cannot be verified will stay in the Trash.", AppLocalization.number(ids.count)),
+                              message: trashConfirmationMessage(message, includesNAS: trash.contains { $0.remoteID != nil }),
                               button: appText("Empty Trash")) else { return }
         Task {
             guard account == accountGeneration else { return }
@@ -208,6 +212,11 @@ extension LibraryStore {
                 alert.runModal()
             } catch { if account == accountGeneration { errorMessage = error.localizedDescription } }
         }
+    }
+
+    private func trashConfirmationMessage(_ message: String, includesNAS: Bool) -> String {
+        guard includesNAS else { return message }
+        return message + "\n\n" + appText("A note restored on another device during deletion may still be permanently deleted by the NAS.")
     }
 
     private func confirmDeletion(title: String, message: String, button: String) -> Bool {

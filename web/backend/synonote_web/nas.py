@@ -56,8 +56,10 @@ PRIVATE_V6 = ipaddress.ip_network("fc00::/7")
 
 
 class NasError(Exception):
-    def __init__(self, code: str, *, diagnostic: dict | None = None):
+    def __init__(self, code: str, *, diagnostic: dict | None = None,
+                 request_rejected: bool = False):
         self.code = code
+        self.request_rejected = request_rejected
         self.diagnostic = {}
         for key, value in (diagnostic or {}).items():
             if key in {"nas_code", "http_status"} and type(value) is int:
@@ -318,20 +320,21 @@ class NasClient(LibraryNasOperations):
         if response.status_code != 200:
             raise NasError("NAS_UNAVAILABLE", diagnostic={"reason": "HTTP_ERROR", "http_status": response.status_code})
 
-        def rejected(error):
+        def rejected(error, *, request_rejected=False):
             code = error.get("code") if isinstance(error, dict) else None
             result = ("OTP_REQUIRED" if auth and code == 403 else
                       "AUTH_FAILED" if auth and code in {400, 401, 402, 404} else
                       "NAS_SESSION_EXPIRED" if not auth and code in {106, 107, 119} else
                       "REMOTE_CHANGED" if code == 1064 else "NAS_API_ERROR")
-            raise NasError(result, diagnostic={"reason": "API_REJECTED", "nas_code": code})
+            raise NasError(result, diagnostic={"reason": "API_REJECTED", "nas_code": code},
+                           request_rejected=request_rejected)
 
         try:
             payload = response.json()
             if not isinstance(payload, dict) or type(payload.get("success")) is not bool:
                 raise ValueError()
             if not payload["success"]:
-                rejected(payload.get("error"))
+                rejected(payload.get("error"), request_rejected=True)
             data = payload.get("data")
             if empty and data is None:
                 return {}

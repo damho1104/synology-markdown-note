@@ -558,6 +558,12 @@ final class ProductionNAS: @unchecked Sendable {
     private var creates = 0, sets = 0, fileCounter = 0
     private var normalizeCode = false, damageCode = false, loseDelete = false, keepDelete = false, deletes = 0
     private var rejectTrash = false, trashRequests = 0
+    private var inaccessibleDeletes: Set<String> = []
+    private var deleteReadbackFailure = false, missingGetFailure: Int?
+    private var nestedDeleteReadback = false, nextReadIsNested = false
+    private var inaccessibleNotes: Set<String> = []
+    private var missingGetCode = 1054
+    private var detailRecycle: [String: Bool?] = [:]
     private var failReadAfterTrash = false, failRead = false
     private var loseRestore = false, restoreRequests = 0
     func loseNextRestoreResponseAndReadback() { lock.lock(); loseRestore = true; lock.unlock() }
@@ -570,8 +576,21 @@ final class ProductionNAS: @unchecked Sendable {
     func downloadedNames() -> [String] { lock.lock(); defer { lock.unlock() }; return downloads }
     func readCount() -> Int { lock.lock(); defer { lock.unlock() }; return reads }
     func normalizeCodeBlocksOnWrite(damageContent: Bool = false) { lock.lock(); normalizeCode = true; damageCode = damageContent; lock.unlock() }
+    func reportUnavailableForMissingNotes() { lock.lock(); defer { lock.unlock() }; missingGetCode = 1033 }
+    func failNextDeleteReadback() { lock.lock(); defer { lock.unlock() }; deleteReadbackFailure = true }
+    func overrideRecycleInDetail(for id: String, value: Bool?) {
+        lock.lock(); defer { lock.unlock() }
+        detailRecycle.updateValue(value, forKey: id)
+    }
+    func rejectReads(for id: String) { lock.lock(); defer { lock.unlock() }; inaccessibleNotes.insert(id) }
     func loseNextDeleteResponse() { lock.lock(); loseDelete = true; lock.unlock() }
+    func keepNoteWithNestedMissingReadback() {
+        lock.lock(); defer { lock.unlock() }
+        keepDelete = true
+        nestedDeleteReadback = true
+    }
     func keepNoteOnNextDelete() { lock.lock(); keepDelete = true; lock.unlock() }
+    func rejectPermanentDelete(for id: String) { lock.lock(); defer { lock.unlock() }; inaccessibleDeletes.insert(id) }
     func deleteCount() -> Int { lock.lock(); defer { lock.unlock() }; return deletes }
     private var downloadFailures: Set<String> = []
     func failDownloads(for noteID: String) { lock.lock(); downloadFailures.insert(noteID); lock.unlock() }
@@ -662,16 +681,38 @@ final class ProductionNAS: @unchecked Sendable {
         }
         if method == "delete", let id = string("object_id"), value("recycle") as? Bool == false {
             guard notes[id]?.recycle == true else { return error(121) }
-            if keepDelete { keepDelete = false; deletes += 1; return response([:]) }
+            if inaccessibleDeletes.contains(id) { return error(1033) }
+            if keepDelete {
+                keepDelete = false
+                nextReadIsNested = nestedDeleteReadback
+                nestedDeleteReadback = false
+                deletes += 1
+                return response([:])
+            }
             deletes += 1; notes.removeValue(forKey: id); favorites.remove(id)
+            if deleteReadbackFailure {
+                deleteReadbackFailure = false
+                missingGetFailure = 105
+            }
             let lost = loseDelete; loseDelete = false
             return response([:], lost: lost)
         }
         if method == "list" { return response(["offset":0, "total":notes.count, "notes":notes.values.map(\.row)]) }
-        if method == "get", let id = string("object_id"), let note = notes[id] {
+        if method == "get", let id = string("object_id") {
             reads += 1
+            if inaccessibleNotes.contains(id) { return error(1033) }
+            if nextReadIsNested {
+                nextReadIsNested = false
+                return response(["result": [["object_id": "unrelated", "success": false, "error": ["code": 1054]]]])
+            }
             if failRead { failRead = false; return error(105) }
-            return response(note.row)
+            guard let note = notes[id] else {
+                if let errorCode = missingGetFailure { missingGetFailure = nil; return error(errorCode) }
+                return error(missingGetCode)
+            }
+            var row = note.row
+            if let override = detailRecycle[id] { row["recycle"] = override }
+            return response(row)
         }
         if method == "download", let id = string("object_id"), let file = string("file_id"), let asset = notes[id]?.files[file] {
             downloads.append(asset.name)

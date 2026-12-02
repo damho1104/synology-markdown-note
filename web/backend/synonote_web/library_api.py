@@ -16,10 +16,10 @@ from __future__ import annotations
 import uuid
 from typing import Literal
 
-from fastapi import HTTPException, Request, Response
+from fastapi import HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .library_nas import LibraryPreflightError
+from .library_nas import LibraryPreflightError, TrashDeleteTargetUnavailable
 
 
 def _text(value, *, empty: bool = False) -> bool:
@@ -80,27 +80,10 @@ def install_library_routes(app, *, nas, read_nas, nas_access, csrf_guard, checke
     share one owner-scoped key, so an uncertain rename/create/move also blocks
     overlapping grouping changes until explicitly reviewed via existing /writes.
     """
-    @app.post("/api/library/action")
-    def library_action(body: LibraryActionInput, request: Request, response: Response):
+    def apply_action(request, response, *, base, owner, command, target, note_id, title):
         from .nas import NasError
 
-        base, _, owner, csrf, _, _ = nas_access(request, response)
-        csrf_guard(request, csrf)
-        if body.kind in {"note", "notebook"} and body.id is not None:
-            checked_id(body.id)
-        if body.kind == "note" and body.action == "move":
-            checked_id(body.value)
-        if body.kind == "stack" and body.action == "create":
-            for notebook_id in body.value:
-                checked_id(notebook_id)
-        # Stack id is its original arbitrary Unicode name; do NOT checked_id it.
-        command = body.model_dump()
         operation_id = str(uuid.uuid4())
-        target = body.id if body.kind == "note" else "library:catalog"
-        if body.kind == "notebook" and body.action == "delete":
-            target = store.NOTEBOOK_DELETE_TARGET
-        note_id = body.id if body.kind == "note" else None
-        title = body.name or body.id or body.action
         if not store.start_write(operation_id, owner, target, note_id, title, command):
             raise HTTPException(409, detail="WRITE_REVIEW_REQUIRED")
         started = False
@@ -117,17 +100,52 @@ def install_library_routes(app, *, nas, read_nas, nas_access, csrf_guard, checke
             nas.apply_library_action(active_base, active, plan)
             store.finish_write(operation_id, uncertain=False)
         except Exception as exc:
+            rejected = isinstance(exc, TrashDeleteTargetUnavailable)
             try:
-                store.finish_write(operation_id, uncertain=started)
+                store.finish_write(operation_id, uncertain=started and not rejected)
             except Exception as store_exc:
                 # A failed status update leaves the original durable pending
                 # reservation in place. It must not mask post-send uncertainty.
                 if started:
                     raise NasError("WRITE_UNCERTAIN") from store_exc
                 raise
+            if rejected:
+                raise HTTPException(503, detail="TRASH_STATUS_UNAVAILABLE") from exc
             if started:
                 raise NasError("WRITE_UNCERTAIN") from exc
             if isinstance(exc, LibraryPreflightError):
                 raise HTTPException(exc.status_code, detail=exc.code) from exc
             raise
+
+    @app.post("/api/library/action")
+    def library_action(body: LibraryActionInput, request: Request, response: Response):
+        base, _, owner, csrf, _, _ = nas_access(request, response)
+        csrf_guard(request, csrf)
+        if body.kind in {"note", "notebook"} and body.id is not None:
+            checked_id(body.id)
+        if body.kind == "note" and body.action == "move":
+            checked_id(body.value)
+        if body.kind == "stack" and body.action == "create":
+            for notebook_id in body.value:
+                checked_id(notebook_id)
+        # Stack id is its original arbitrary Unicode name.
+        target = body.id if body.kind == "note" else "library:catalog"
+        if body.kind == "notebook" and body.action == "delete":
+            target = store.NOTEBOOK_DELETE_TARGET
+        apply_action(request, response, base=base, owner=owner, command=body.model_dump(),
+                     target=target, note_id=body.id if body.kind == "note" else None,
+                     title=body.name or body.id or body.action)
         return {"ok": True}
+
+    @app.delete("/api/notes/{note_id}/trash")
+    def delete_trashed_note(note_id: str, request: Request, response: Response,
+                            version: str = Query(min_length=1, max_length=128)):
+        base, _, owner, csrf, _, _ = nas_access(request, response)
+        csrf_guard(request, csrf)
+        checked_id(note_id)
+        if not _text(version):
+            raise HTTPException(422, detail="INVALID_NOTE_VERSION")
+        command = {"kind": "note", "action": "permanent_delete", "id": note_id, "version": version}
+        apply_action(request, response, base=base, owner=owner, command=command,
+                     target=note_id, note_id=note_id, title=note_id)
+        return {"deleted": True}

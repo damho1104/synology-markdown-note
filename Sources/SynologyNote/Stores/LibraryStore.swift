@@ -42,6 +42,7 @@ final class LibraryStore {
     var deletingNoteIDs: Set<UUID> = []
     var pendingUploadCount = 0
     var syncHolds: [UUID: PendingOperation] = [:]
+    var notesWithSyncAttempts: Set<UUID> = []
     var uploadProgress: String?
     var uploadError: String?
     var uploadStatus = appText("Automatic Sync After NAS Connection")
@@ -153,6 +154,7 @@ final class LibraryStore {
         let rows = try await repo.listNotes()
         let books = try await repo.notebooks()
         let pending = try await repo.pendingOperations()
+        let attemptIDs = try await repo.syncAttemptNoteIDs()
         let searches = try await repo.savedSearches()
         let graph = try await repo.noteGraph(summaries: rows)
         var matches: [UUID: Set<UUID>] = [:]
@@ -161,6 +163,7 @@ final class LibraryStore {
         }
         guard generation == accountGeneration, changeVersion == localChangeVersion, !Task.isCancelled else { return }
         pendingUploadCount = pending.count
+        notesWithSyncAttempts = attemptIDs
         let noteIDs = Set(rows.map(\.id))
         syncHolds = Dictionary(uniqueKeysWithValues: pending.compactMap { operation in
             guard operation.state != .pending, noteIDs.contains(operation.noteID) else { return nil }

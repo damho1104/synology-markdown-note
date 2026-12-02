@@ -69,5 +69,5 @@ export function useUploadQueue(uploads: DraftUploads | undefined, csrf: string,
     }
   }, [uploads, csrf, holdTransfers, reviewing, patch]);
 
-  return {files: files.current, abort: (id: string) => jobs.current.get(id)?.abort()};
+  return {files: files.current, isBusy: () => jobs.current.size > 0, abort: (id: string) => jobs.current.get(id)?.abort()};
 }

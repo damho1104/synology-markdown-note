@@ -1162,6 +1162,15 @@ it('folds both navigation panels independently and remembers visibility without 
   expect(screen.getByRole('button',{name:'노트 목록 접기'}).getAttribute('aria-expanded')).toBe('true')
 })
 
+it('places sync holds directly below the full graph in the sidebar', async () => {
+  mount()
+  const graph = screen.getByRole('button', {name:'전체 그래프'})
+  const hold = screen.getByRole('button', {name:'동기화 보류'})
+  expect(graph.nextElementSibling).toBe(hold)
+  fireEvent.click(hold)
+  await waitFor(() => expect(new URLSearchParams(location.search).get('f')).toBe('sync-hold'))
+})
+
 it('starts background indexing on a note page and shares it with the full graph page',async () => {
   const originalFetch=vi.mocked(fetch).getMockImplementation()!
   let finish:(value:Response)=>void = () => {}

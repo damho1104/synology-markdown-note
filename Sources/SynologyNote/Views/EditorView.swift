@@ -65,7 +65,7 @@ struct EditorView: View {
                     Button(appText("Restore")) { library.toggleTrash(session) }
                     Button(appText("Delete Permanently…"), role: .destructive) { library.promptPermanentlyDelete(session) }
                         .disabled(!library.canPermanentlyDelete(session.note))
-                        .help(appText("Connect to the NAS and sync the Trash to permanently delete this note."))
+                        .help(appText("Permanently delete this note from the Trash."))
                 }.padding(12).background(.quaternary)
             }
             if showsSyncResolution, let hold = library.syncHolds[session.id], hold.state != .conflict {
@@ -110,6 +110,12 @@ struct EditorView: View {
                     Task { await library.retryHeldUpload(noteID: session.id) }
                 }
                 .disabled(!library.canRetryHeldUpload)
+            }
+            if library.canDeleteHeldLocalDraft(session) {
+                Button(appText("Cancel Sync and Delete from This Mac…"), role: .destructive) {
+                    library.promptDeleteHeldLocalDraft(session)
+                }
+                .disabled(!library.canStartTrashDeletion)
             }
         }
         .padding(12)

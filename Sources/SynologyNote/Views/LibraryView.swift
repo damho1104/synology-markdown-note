@@ -309,8 +309,10 @@ struct LibraryView: View {
                                 Button(note.isFavorite ? appText("Remove from Favorites") : appText("Favorites")) { Task { if let target = await library.session(for: note.id, waitForContent: true) { library.toggleFavorite(target) } } }
                                 Button(note.isTrashed ? appText("Restore Note") : appText("Move to Trash")) { Task { if let target = await library.session(for: note.id, waitForContent: true) { library.toggleTrash(target) } } }
                                 if note.isTrashed {
-                                    Button(appText("Delete Permanently…"), role: .destructive) { Task { if let target = await library.session(for: note.id) { library.promptPermanentlyDelete(target) } } }
-                                        .disabled(!library.isConnected || library.isPushing || library.isRefreshing || (note.syncState != .synced && note.syncState != .local))
+                                    Button(appText("Delete Permanently…"), role: .destructive) {
+                                        library.promptPermanentlyDelete(noteID: note.id, title: note.title)
+                                    }
+                                    .disabled(!library.canStartTrashDeletion)
                                 }
                             }
                     }
@@ -322,6 +324,11 @@ struct LibraryView: View {
                 HStack(spacing: 6) {
                     Text(appText("Notes: %@", AppLocalization.number(rows.count)))
                     Spacer(minLength: 4)
+                    if filter == .trash {
+                        Button(appText("Empty Trash…"), role: .destructive) { library.promptEmptyTrash() }
+                            .disabled(!library.canStartTrashDeletion || !library.summaries.contains(where: \.isTrashed))
+                            .controlSize(.small)
+                    }
                     if library.isCachingOffline {
                         ProgressView().controlSize(.mini)
                         Text("\(library.offlineCompleted)/\(library.offlineTotal)").monospacedDigit()

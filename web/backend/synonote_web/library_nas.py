@@ -1,8 +1,7 @@
-"""One-shot library mutations, using NoteStationClient.swift's NAS contracts.
+"""One-shot Note Station library mutations.
 
-Compose as ``class NasClient(LibraryNasOperations, ...)``. Preflight is read-only
-and may be retried by read_nas. apply_library_action must never be retried: any
-exception after entry means WRITE_UNCERTAIN, even a typed NAS rejection.
+Preflight is read-only and may be retried by read_nas. Once a mutation starts,
+only reads can be retried. Unconfirmed outcomes remain WRITE_UNCERTAIN.
 """
 from __future__ import annotations
 
@@ -20,6 +19,7 @@ BOOK = "SYNO.NoteStation.Notebook"
 SHORTCUT = "SYNO.NoteStation.Shortcut"
 STACK = "SYNO.NoteStation.Stack"
 INFO = "SYNO.NoteStation.Info"
+READBACK_DELAYS = (0, 0.05, 0.15)
 
 
 class LibraryPreflightError(Exception):
@@ -27,6 +27,10 @@ class LibraryPreflightError(Exception):
     def __init__(self, code: str, status_code: int = 409):
         self.code, self.status_code = code, status_code
         super().__init__(code)
+
+
+class TrashDeleteTargetUnavailable(Exception):
+    """Note Station explicitly rejected the one-note delete with error 1033."""
 
 
 @dataclass(frozen=True)
@@ -106,6 +110,33 @@ class LibraryNasOperations:
         return frozenset(row["object_id"] for row in rows
                          if row["parent_id"] == notebook_id and not row["recycle"])
 
+    def _preflight_trash_delete(self, client, base, login, command) -> LibraryPlan:
+        from .nas import NasError
+
+        note_id = command["id"]
+        try:
+            rows = self._list(client, base, login, NOTE, "notes", 3)
+            before = next((row for row in rows if row["object_id"] == note_id), None)
+            if before is None:
+                raise LibraryPreflightError("NOTE_NOT_FOUND", 404)
+            _require(type(before.get("recycle")) in (bool, int) and before["recycle"] in (0, 1)
+                     and type(before.get("ver")) in (str, int) and bool(str(before["ver"])))
+            _require(bool(before["recycle"]), "REMOTE_CHANGED")
+            version = str(before["ver"])
+            _require(command["version"] == version, "REMOTE_CHANGED")
+            # Resolve capabilities and read the note again to catch restores,
+            # edits, and interrupted SourceEnvelope writes before deleting.
+            routing = self._info(client, base, NOTE, 3, 3, login)
+            detail = self.fetch(base, login, note_id)
+            _require(detail["trashed"] and detail["version"] == version, "REMOTE_CHANGED")
+            _require(not detail["locked"] and not detail.get("write_in_progress"), "DOCUMENT_READ_ONLY")
+        except NasError as exc:
+            if exc.code in {"NAS_UNAVAILABLE", "NAS_API_ERROR"}:
+                raise LibraryPreflightError("TRASH_STATUS_UNAVAILABLE", 503) from exc
+            raise
+        return LibraryPlan(base, command, NOTE, "delete", routing,
+                           {"object_id": note_id, "recycle": False}, before, {})
+
     def preflight_library_action(self, base: str, login: NasLogin, command: dict) -> LibraryPlan:
         """Read and prepare an already validated library_api.LibraryActionInput.
 
@@ -120,6 +151,8 @@ class LibraryNasOperations:
         recycled_note_ids = frozenset()
         with self._client() as client:
             if kind == "note":
+                if action == "permanent_delete":
+                    return self._preflight_trash_delete(client, base, login, command)
                 # fetch inspects SourceEnvelope staging attachments. Raw Note/get
                 # alone cannot detect an interrupted Markdown two-phase write.
                 detail = self.fetch(base, login, object_id)
@@ -221,7 +254,7 @@ class LibraryNasOperations:
 
     def _verify_library_note(self, client, base, login, plan, version):
         from .nas import NasError
-        for attempt, delay in enumerate((0, 0.05, 0.15)):
+        for attempt, delay in enumerate(READBACK_DELAYS):
             if delay: time.sleep(delay)
             try:
                 actual = self._library_note(client, base, login, plan.command['id'])
@@ -248,9 +281,8 @@ class LibraryNasOperations:
                     if origin not in books and actual['parent_id'] in books:
                         expected['parent_id'] = actual['parent_id']
             # A successful but sparse mutation response is only a receipt of
-            # acceptance. Every intended field and invariant must be read back;
-            # a lost/rejected response never reaches this reader. NAS metadata
-            # changes (verified live for move) need not change content version.
+            # acceptance. Every intended field and invariant must be read back.
+            # NAS metadata changes need not change the content version.
             if plan.api == NOTE:
                 if version is not None and actual['ver'] != version:
                     if actual['ver'] == plan.before['ver']: continue
@@ -260,16 +292,64 @@ class LibraryNasOperations:
                 return
         _require(False)
 
+    def _verify_trash_delete(self, client, base, login, note_id, *, acknowledged):
+        from .nas import NasError
+
+        for delay in READBACK_DELAYS:
+            if delay:
+                time.sleep(delay)
+            try:
+                self._call(client, base, login, NOTE, "get", 3, 2, {"object_id": note_id})
+            except NasError as exc:
+                # The official client maps 1054 to note_not_exist. The
+                # exact-ID read can distinguish this from permission errors
+                # and from entries skipped by a changing paginated list.
+                if exc.request_rejected and exc.diagnostic.get("nas_code") == 1054:
+                    return
+                if acknowledged and exc.request_rejected and exc.diagnostic.get("nas_code") == 1033:
+                    # This NAS can report "unavailable" after a successful
+                    # delete. It also reports 1033 for permission failures.
+                    # Require the receipt and an independent list read.
+                    try:
+                        rows = self._list(client, base, login, NOTE, "notes", 3)
+                    except NasError as list_error:
+                        if list_error.code not in {"NAS_UNAVAILABLE", "NAS_API_ERROR", "REMOTE_CHANGED"}:
+                            raise
+                    else:
+                        if all(row["object_id"] != note_id for row in rows):
+                            return
+                if exc.code not in {"NAS_UNAVAILABLE", "NAS_API_ERROR", "REMOTE_CHANGED"}:
+                    raise
+        raise NasError("WRITE_UNCERTAIN")
+
     def apply_library_action(self, base: str, login: NasLogin, plan: LibraryPlan) -> None:
         """Mutation boundary: send once, verify by reads, never replay/relogin."""
         from .nas import NasError
         try:
             _require(base == plan.base)
             with self._client() as client:
-                receipt = self._library_send(client, base, login, plan, plan.method, plan.params)
                 command = plan.command
+                try:
+                    receipt = self._library_send(client, base, login, plan, plan.method, plan.params)
+                    acknowledged = True
+                except NasError as exc:
+                    acknowledged = False
+                    if (command["action"] == "permanent_delete"
+                            and exc.diagnostic.get("reason") == "API_REJECTED"
+                            and exc.diagnostic.get("nas_code") == 1033):
+                        # drive_get_failed rejects the target lookup. It does
+                        # not establish whether the note exists on the NAS.
+                        raise TrashDeleteTargetUnavailable() from exc
+                    if (command["action"] not in {"permanent_delete", "restore"}
+                            or (exc.code != "NAS_UNAVAILABLE" and exc.diagnostic.get("reason") != "INVALID_RESPONSE")):
+                        raise
+                    # The state change can be visible even if the response was lost.
+                    receipt = {}
                 if command["kind"] == "note":
                     note_id = command["id"]
+                    if command["action"] == "permanent_delete":
+                        self._verify_trash_delete(client, base, login, note_id, acknowledged=acknowledged)
+                        return
                     version = None
                     if plan.api == NOTE:
                         row = receipt
@@ -310,5 +390,7 @@ class LibraryNasOperations:
                             row["object_id"] for row in rows if type(row.get("recycle")) in (bool, int)
                             and row["recycle"] == 1
                         })
+        except TrashDeleteTargetUnavailable:
+            raise
         except Exception as exc:
             raise NasError("WRITE_UNCERTAIN") from exc

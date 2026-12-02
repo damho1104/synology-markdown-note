@@ -108,7 +108,7 @@ extension LibraryStore {
                 let assets = try AttachmentStore(directory: directory.appendingPathComponent("assets"))
                 accountGeneration += 1
                 repository = repo; attachments = assets
-                sessions = [:]; summaries = []; notebooks = []; syncHolds = [:]
+                sessions = [:]; summaries = []; notebooks = []; syncHolds = [:]; notesWithSyncAttempts = []
                 savedSearches = []; savedSearchMatches = [:]; backlinks = [:]; noteGraph = NoteGraph()
                 search = ""; fullTextMatches = []; resetAdvancedFilters()
             }
@@ -324,7 +324,7 @@ extension LibraryStore {
     }
 
     private func downloadContent(for session: EditorSession) async {
-        guard let client, let remoteID = session.note.remoteID else { return }
+        guard let client, let remoteID = session.note.remoteID, !deletingNoteIDs.contains(session.id) else { return }
         let account = accountGeneration, connection = connectionGeneration, repo = repository, assets = attachments
         guard session.workspaceGeneration == account else { return }
         do {
@@ -334,7 +334,8 @@ extension LibraryStore {
             incoming.id = session.id
             guard account == accountGeneration, connection == connectionGeneration, self.client === client, session.workspaceGeneration == account else { return }
             await save(session)
-            guard account == accountGeneration, connection == connectionGeneration, self.client === client, session.workspaceGeneration == account else { return }
+            guard account == accountGeneration, connection == connectionGeneration, self.client === client,
+                  sessions[session.id] === session, !Task.isCancelled, !deletingNoteIDs.contains(session.id) else { return }
             guard try await !repo.syncAttempts().contains(where: { $0.note.id == session.id }) else { return }
             let mergeGeneration = session.editGeneration
             let merged = try await repo.mergeRemote(incoming, ifUnchangedFrom: baseline)
@@ -359,10 +360,10 @@ extension LibraryStore {
             }
             try await reload()
         } catch RemoteContentPending.markdownPublication {
-            guard account == accountGeneration, connection == connectionGeneration, self.client === client else { return }
+            guard account == accountGeneration, connection == connectionGeneration, self.client === client, !Task.isCancelled else { return }
             session.isWaitingForMarkdownSource = true
         } catch {
-            guard account == accountGeneration, connection == connectionGeneration, self.client === client else { return }
+            guard account == accountGeneration, connection == connectionGeneration, self.client === client, !Task.isCancelled else { return }
             session.saveError = nil
             session.note.lastError = appText("Could not download the note body from the NAS: ") + error.localizedDescription
             connectionError = error.localizedDescription

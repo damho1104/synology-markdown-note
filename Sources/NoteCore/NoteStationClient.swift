@@ -436,17 +436,35 @@ public actor NoteStationClient {
                               cap: 3, minimum: 3, params: params, allowsEmptyData: true)
     }
 
+    public enum PermanentDeletionOutcome {
+        case deletedOnNAS, alreadyAbsent, unavailableOnNAS
+    }
+
     /// Official deleteNoteAsync: v3 delete, recycle=false means permanent.
-    public func permanentlyDeleteNote(noteID: String, baseVersion: String) async throws {
+    @discardableResult
+    public func permanentlyDeleteNote(noteID: String, baseVersion: String?) async throws -> PermanentDeletionOutcome {
         guard capabilities.supportsWrites else { throw NoteStationError.writeContractUnvalidated }
         try requireIdentifier(noteID, name: "noteID")
         let attempt = generation
-        // A retry can confirm a deletion whose original readback failed. A
-        // paginated list can omit a live note during concurrent list changes.
-        guard let current = try await permanentDeleteTarget(noteID: noteID, generation: attempt) else {
+        let target: [String: Any]?
+        do {
+            target = try await permanentDeleteTarget(noteID: noteID, generation: attempt)
+        } catch NoteStationError.api(code: 1033) {
+            // An unavailable note may still exist. A complete fresh list can
+            // authorize removal of the Mac copy only, without a NAS write.
+            let rows = try await list(api: Self.noteAPI, cap: 3, minimum: 2, key: "notes", identity: "object_id")
+            try requireValidationConnection(attempt)
+            guard !rows.contains(where: { $0["object_id"] as? String == noteID }) else {
+                throw NoteStationError.api(code: 1033)
+            }
             summaries.removeValue(forKey: noteID)
-            return
+            return .unavailableOnNAS
         }
+        guard let current = target else {
+            summaries.removeValue(forKey: noteID)
+            return .alreadyAbsent
+        }
+        guard let baseVersion else { throw SyncError.trashUncertain }
         guard try string(current, "ver") == baseVersion else { throw NoteStationError.versionConflict }
         let isTrashed: Bool
         if let recycle = try flag(current, "recycle") {
@@ -477,7 +495,7 @@ public actor NoteStationClient {
             }
             guard try await permanentDeleteTarget(noteID: noteID, generation: attempt) == nil else { throw error }
             summaries.removeValue(forKey: noteID)
-            return
+            return .deletedOnNAS
         }
         do {
             guard try await permanentDeleteTarget(noteID: noteID, generation: attempt) == nil else {
@@ -491,6 +509,7 @@ public actor NoteStationClient {
             guard !listed.contains(where: { $0.id == noteID }) else { throw NoteStationError.invalidResponse }
         }
         summaries.removeValue(forKey: noteID)
+        return .deletedOnNAS
     }
 
     private func permanentDeleteTarget(noteID: String, generation: UUID) async throws -> [String: Any]? {

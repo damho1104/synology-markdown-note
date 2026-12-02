@@ -535,9 +535,7 @@
 "The note stays in this Mac’s Trash and is removed from the upload queue." = "메모는 이 Mac의 휴지통에 남고 업로드 대기열에서 빠집니다.";
 "The NAS copy could not be verified." = "NAS 사본을 확인할 수 없습니다.";
 "Wait for sync to finish before deleting notes." = "동기화가 끝난 뒤 메모를 삭제하세요.";
-"This removes the local copy and any pending changes. If the note is in the NAS Trash, it will be removed there and on other devices." = "로컬 사본과 동기화 대기 변경을 삭제합니다. NAS 휴지통에 있는 메모는 NAS와 다른 기기에서도 삭제됩니다.";
-"Delete Only from This Mac?" = "이 Mac에서만 삭제할까요?";
-"The NAS copy could not be verified and may remain on the NAS. This permanently deletes the local copy and cancels pending sync." = "NAS 사본을 확인할 수 없어 NAS에 메모가 남을 수 있습니다. 이 Mac의 사본을 영구 삭제하고 동기화 대기를 취소합니다.";
+"A verified note in the NAS Trash will be deleted there and on other devices. If the NAS reports the note is missing, or the note is unavailable and absent from the NAS list, only the copy on this Mac will be deleted." = "NAS 휴지통에 있는 것으로 확인된 메모는 NAS와 다른 기기에서도 삭제됩니다. NAS가 메모가 없다고 응답하거나, 메모를 사용할 수 없고 NAS 목록에도 없으면 이 Mac의 사본만 삭제됩니다.";
 "Delete from This Mac" = "이 Mac에서 삭제";
 "Cancel Sync and Delete from This Mac?" = "동기화를 취소하고 이 Mac에서 삭제할까요?";
 "Cancel Sync and Delete from This Mac…" = "동기화 취소 후 이 Mac에서 삭제…";
@@ -545,9 +543,9 @@
 "Empty Trash?" = "휴지통을 비울까요?";
 "Empty Trash" = "휴지통 비우기";
 "Empty Trash…" = "휴지통 비우기…";
-"Attempt to permanently delete %@ notes. Notes that cannot be verified will stay in the Trash." = "메모 %@개의 영구 삭제를 시도합니다. 삭제할 수 있는지 확인하지 못한 메모는 휴지통에 남습니다.";
+"Attempt to permanently delete %@ notes. If the NAS reports a note is missing, or the note is unavailable and absent from the NAS list, only the copy on this Mac will be deleted." = "메모 %@개의 영구 삭제를 시도합니다. NAS가 메모가 없다고 응답하거나, 메모를 사용할 수 없고 NAS 목록에도 없으면 이 Mac의 사본만 삭제됩니다.";
 "Empty Trash Results" = "휴지통 비우기 결과";
-"Deleted %@ · Remaining %@" = "삭제 %@개 · 남은 메모 %@개";
+"Deleted on NAS %@ · Deleted only on this Mac %@ · Remaining %@" = "NAS에서 삭제 %@개 · 이 Mac에서만 삭제 %@개 · 남음 %@개";
 "Only notes in the Trash can be permanently deleted." = "휴지통에 있는 메모만 영구 삭제할 수 있습니다.";
 "Permanently delete this note from the Trash." = "이 메모를 휴지통에서 영구 삭제합니다.";
 "A note restored on another device during deletion may still be permanently deleted by the NAS." = "삭제 중 다른 기기에서 메모를 복원해도 NAS에서 영구 삭제될 수 있습니다.";

@@ -563,6 +563,10 @@ final class ProductionNAS: @unchecked Sendable {
     private var nestedDeleteReadback = false, nextReadIsNested = false
     private var inaccessibleNotes: Set<String> = []
     private var missingGetCode = 1054
+    private var incompleteNoteList = false
+    private var permanentDeleteRequests = 0
+    func returnIncompleteNoteList() { lock.lock(); defer { lock.unlock() }; incompleteNoteList = true }
+    func permanentDeleteRequestCount() -> Int { lock.lock(); defer { lock.unlock() }; return permanentDeleteRequests }
     private var detailRecycle: [String: Bool?] = [:]
     private var failReadAfterTrash = false, failRead = false
     private var loseRestore = false, restoreRequests = 0
@@ -680,6 +684,7 @@ final class ProductionNAS: @unchecked Sendable {
             return response([:], lost: lost)
         }
         if method == "delete", let id = string("object_id"), value("recycle") as? Bool == false {
+            permanentDeleteRequests += 1
             guard notes[id]?.recycle == true else { return error(121) }
             if inaccessibleDeletes.contains(id) { return error(1033) }
             if keepDelete {
@@ -697,7 +702,10 @@ final class ProductionNAS: @unchecked Sendable {
             let lost = loseDelete; loseDelete = false
             return response([:], lost: lost)
         }
-        if method == "list" { return response(["offset":0, "total":notes.count, "notes":notes.values.map(\.row)]) }
+        if method == "list" {
+            if incompleteNoteList { return response(["offset":0, "total":1, "notes":[]]) }
+            return response(["offset":0, "total":notes.count, "notes":notes.values.map(\.row)])
+        }
         if method == "get", let id = string("object_id") {
             reads += 1
             if inaccessibleNotes.contains(id) { return error(1033) }

@@ -2797,6 +2797,14 @@ export function Workspace({
               <Network size={16} />
               <span>{t("common.fullGraph")}</span>
             </button>
+            <button
+              className={`native-nav mobile-shelves-only ${route.filter === "sync-hold" ? "selected" : ""}`}
+              onClick={() => selectFilter("sync-hold")}
+            >
+              <ShieldAlert size={16} />
+              <span>{t("workspace.syncOnHold")}</span>
+              {!!heldDrafts.length && <small>{heldDrafts.length}</small>}
+            </button>
             <div className="sidebar-section mobile-shelves-only">{t("workspace.stacksNotebooks")}</div>
             <div className="sidebar-create-actions mobile-shelves-only" role="group" aria-label={t("workspace.addStackOrNotebook")}>
             <button
@@ -2918,14 +2926,6 @@ export function Workspace({
                 ))}
               </>
             )}
-            <button
-              className={`native-nav mobile-shelves-only ${route.filter === "sync-hold" ? "selected" : ""}`}
-              onClick={() => selectFilter("sync-hold")}
-            >
-              <ShieldAlert size={16} />
-              <span>{t("workspace.syncOnHold")}</span>
-              {!!heldDrafts.length && <small>{heldDrafts.length}</small>}
-            </button>
             <button
               className={`native-nav trash-nav mobile-shelves-only ${route.filter === "trash" ? "selected" : ""}`}
               onClick={() => selectFilter("trash")}

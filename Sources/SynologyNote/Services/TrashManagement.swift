@@ -222,7 +222,7 @@ extension LibraryStore {
     private func confirmDeletion(title: String, message: String, button: String) -> Bool {
         let alert = NSAlert()
         alert.messageText = title
-        alert.informativeText = message
+        alert.informativeText = message + "\n\n" + appText("Permanently deleted items cannot be restored.")
         alert.alertStyle = .critical
         alert.addButton(withTitle: button).keyEquivalent = ""
         alert.addButton(withTitle: appText("Cancel")).keyEquivalent = "\r"

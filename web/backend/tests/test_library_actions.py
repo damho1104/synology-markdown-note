@@ -232,7 +232,7 @@ def test_missing_trash_note_authorizes_browser_cleanup_without_sending_nas_delet
     assert not station.mutations and not store.pending_writes(OWNER)
 
 
-@pytest.mark.parametrize("case", ["still_listed", "incomplete_list", "nested_missing", "listed_changed"])
+@pytest.mark.parametrize("case", ["incomplete_list", "nested_missing", "listed_changed"])
 def test_trash_preflight_cannot_authorize_browser_cleanup_on_ambiguous_absence(
         harness, delete_trashed_note, monkeypatch, case):
     station, store, _, _ = harness
@@ -241,11 +241,9 @@ def test_trash_preflight_cannot_authorize_browser_cleanup_on_ambiguous_absence(
 
     def ambiguous(request):
         form = parse_qs(request.content.decode())
-        if form["api"] == [NOTE] and form["method"] == ["list"] and case != "still_listed":
+        if form["api"] == [NOTE] and form["method"] == ["list"]:
             return station.ok({"total": int(case == "incomplete_list"), "offset": 0, "notes": []})
         if form["api"] == [NOTE] and form["method"] == ["get"]:
-            if case == "still_listed":
-                return httpx.Response(200, json={"success": False, "error": {"code": 1033}})
             if case == "nested_missing":
                 return station.ok({"result": [{"object_id": "other-note", "success": False, "error": {"code": 1054}}]})
         return original(request)
@@ -261,7 +259,7 @@ def test_trash_preflight_cannot_authorize_browser_cleanup_on_ambiguous_absence(
 
 
 @pytest.mark.parametrize("after_delete", [False, True])
-def test_shifting_trash_list_pages_cannot_confirm_1033(
+def test_shifting_trash_list_pages_never_count_1033_as_a_nas_delete(
         harness, delete_trashed_note, monkeypatch, after_delete):
     station, store, _, _ = harness
     station.note["recycle"] = True
@@ -288,7 +286,7 @@ def test_shifting_trash_list_pages_cannot_confirm_1033(
         assert response.status_code == 409 and response.json() == {"error": "WRITE_UNCERTAIN"}
         assert len(station.mutations) == 1 and store.pending_writes(OWNER)[0]["status"] == "uncertain"
     else:
-        assert response.status_code == 503 and response.json() == {"detail": "TRASH_STATUS_UNAVAILABLE"}
+        assert response.status_code == 200 and response.json() == {"deleted": False, "local_only": True}
         assert not station.mutations and not store.pending_writes(OWNER)
     assert not station.permanently_deleted
 

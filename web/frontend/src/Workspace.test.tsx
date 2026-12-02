@@ -88,6 +88,47 @@ it("empties a Trash that contains only a browser copy of an unavailable NAS note
   expect(sessionStorage.getItem(key)).toBeNull()
 })
 
+it("keeps a browser-only deletion out of Trash after the NAS lists the same note again", async () => {
+  setLanguage("en")
+  window.history.replaceState({}, "", "/?f=trash")
+  const original = vi.mocked(fetch).getMockImplementation()!
+  const refreshed = vi.fn()
+  let removed = false
+  vi.mocked(fetch).mockImplementation(async (path, init) => {
+    if (path === "/api/notes") {
+      if (removed) refreshed()
+      return Response.json({notes:[trashed]})
+    }
+    if (init?.method === "DELETE") {
+      removed = true
+      return Response.json({deleted:false, local_only:true})
+    }
+    return original(path, init)
+  })
+  const {unmount} = mount()
+  fireEvent.click(await screen.findByRole("button", {name:"Empty Trash"}))
+  await screen.findByText("Deleted on NAS: 0 · Deleted only in this browser: 1 · Remaining: 0")
+  await waitFor(() => expect(refreshed).toHaveBeenCalledOnce())
+  expect(screen.queryByRole("button", {name:/기존 제목/})).toBeNull()
+  unmount()
+  sessionStorage.clear()
+  const reopened = mount()
+  await waitFor(() => expect(reopened.container.querySelector('.nas-connection-status[data-connected="true"]')).toBeTruthy())
+  expect(screen.queryByRole("button", {name:/기존 제목/})).toBeNull()
+})
+
+it("does not expose permanent deletion outside the Trash view", async () => {
+  setLanguage("en")
+  window.history.replaceState({}, "", "/?n=book1&note=note1")
+  const original = vi.mocked(fetch).getMockImplementation()!
+  vi.mocked(fetch).mockImplementation(async (path, init) =>
+    path === "/api/notes" ? Response.json({notes:[note]}) :
+    path === "/api/notes/note1" ? Response.json({...trashed, title:"Moved to Trash on another device"}) : original(path, init))
+  mount()
+  await screen.findByRole("heading", {name:"Moved to Trash on another device"})
+  expect(screen.queryByRole("button", {name:"Permanently Delete"})).toBeNull()
+})
+
 it("removes an unavailable note's browser draft after one individual confirmation", async () => {
   setLanguage("en")
   window.history.replaceState({}, "", "/?f=trash&note=note1")
@@ -391,11 +432,14 @@ it("can keep a never-submitted draft in browser Trash and deletes it without a N
   sessionStorage.setItem(key, JSON.stringify({key: "new:book1", notebook_id: "book1", title: "Browser draft",
     html: "<p></p>", markdown: "unsent", client_request_id: "local1", resume_paused: true}))
   mount()
-  fireEvent.click(await screen.findByRole("button", {name: "Keep Only in This Browser"}))
+  const keep = await screen.findByRole("button", {name: "Keep Only in This Browser"})
+  expect(screen.queryByRole("button", {name:"Permanently Delete"})).toBeNull()
+  expect(screen.queryByRole("button", {name:"Cancel Sync and Delete from This Browser"})).toBeNull()
+  fireEvent.click(keep)
   expect(sessionStorage.getItem(key)).toBeNull()
   fireEvent.click(screen.getByRole("button", {name: "Trash"}))
   fireEvent.click(await screen.findByRole("button", {name: /Browser draft/}))
-  fireEvent.click(await screen.findByRole("button", {name: "Cancel Sync and Delete from This Browser"}))
+  fireEvent.click(await screen.findByRole("button", {name: "Permanently Delete"}))
   await waitFor(() => expect(screen.queryByRole("button", {name: /Browser draft/})).toBeNull())
   expect(vi.mocked(fetch).mock.calls.some(([, init]) => ["POST", "PUT", "DELETE"].includes(init?.method ?? ""))).toBe(false)
 })

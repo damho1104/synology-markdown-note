@@ -535,7 +535,7 @@
 "The note stays in this Mac’s Trash and is removed from the upload queue." = "The note stays in this Mac’s Trash and is removed from the upload queue.";
 "The NAS copy could not be verified." = "The NAS copy could not be verified.";
 "Wait for sync to finish before deleting notes." = "Wait for sync to finish before deleting notes.";
-"A verified note in the NAS Trash will be deleted there and on other devices. If the NAS reports the note is missing, or the note is unavailable and absent from the NAS list, only the copy on this Mac will be deleted." = "A verified note in the NAS Trash will be deleted there and on other devices. If the NAS reports the note is missing, or the note is unavailable and absent from the NAS list, only the copy on this Mac will be deleted.";
+"A verified note in the NAS Trash will be deleted there and on other devices. If the NAS reports the note is missing or unavailable, only the copy on this Mac will be deleted." = "A verified note in the NAS Trash will be deleted there and on other devices. If the NAS reports the note is missing or unavailable, only the copy on this Mac will be deleted.";
 "Delete from This Mac" = "Delete from This Mac";
 "Cancel Sync and Delete from This Mac?" = "Cancel Sync and Delete from This Mac?";
 "Cancel Sync and Delete from This Mac…" = "Cancel Sync and Delete from This Mac…";
@@ -543,7 +543,7 @@
 "Empty Trash?" = "Empty Trash?";
 "Empty Trash" = "Empty Trash";
 "Empty Trash…" = "Empty Trash…";
-"Attempt to permanently delete %@ notes. If the NAS reports a note is missing, or the note is unavailable and absent from the NAS list, only the copy on this Mac will be deleted." = "Attempt to permanently delete %@ notes. If the NAS reports a note is missing, or the note is unavailable and absent from the NAS list, only the copy on this Mac will be deleted.";
+"Attempt to permanently delete %@ notes. If the NAS reports a note is missing or unavailable, only the copy on this Mac will be deleted." = "Attempt to permanently delete %@ notes. If the NAS reports a note is missing or unavailable, only the copy on this Mac will be deleted.";
 "Empty Trash Results" = "Empty Trash Results";
 "Deleted on NAS %@ · Deleted only on this Mac %@ · Remaining %@" = "Deleted on NAS %@ · Deleted only on this Mac %@ · Remaining %@";
 "Only notes in the Trash can be permanently deleted." = "Only notes in the Trash can be permanently deleted.";

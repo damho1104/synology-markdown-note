@@ -77,15 +77,19 @@ import Testing
         #expect(try await !repo.revisions(noteID: b.id).isEmpty)
     }
 
-    @Test func deletesHeldLocalDraftAndCancelsItsUpload() async throws {
+    @Test func localDraftCanOnlyBePermanentlyDeletedAfterMovingToTrash() async throws {
         let f = try await ProductionFixture.make(); defer { f.close() }
         let store = try makeStore(f)
         let saved = try await store.repository.save(NoteRecord(notebookID: "book", markdown: "local draft"))
         try await store.repository.fail(noteID: saved.id, message: "Local validation failed")
         try await store.reload()
         let session = try #require(await store.session(for: saved.id))
-        #expect(store.canDeleteHeldLocalDraft(session))
-        try await store.deleteHeldLocalDraft(noteID: saved.id)
+        await #expect(throws: RepositoryError.self) { try await deleteConfirmed(session.id, in: store) }
+        #expect(try await store.repository.note(id: saved.id) != nil)
+        store.toggleTrash(session)
+        await store.flush()
+        #expect(try await store.repository.note(id: saved.id)?.isTrashed == true)
+        try await deleteConfirmed(session.id, in: store)
         #expect(try await store.repository.note(id: saved.id) == nil)
         #expect(try await store.repository.pendingOperations().isEmpty)
         await store.pushPendingUploads()
@@ -127,7 +131,7 @@ import Testing
         #expect(f.server.permanentDeleteRequestCount() == 0)
     }
 
-    @Test func emptyTrashCountsNASAndLocalDeletesAndKeepsAListed1033Note() async throws {
+    @Test func emptyTrashCountsNASAndLocalDeletesIncludingAListed1033Note() async throws {
         let f = try await ProductionFixture.make(); defer { f.close() }
         let store = try makeStore(f)
         defer { store.uploadTask?.cancel(); store.uploadLoop?.cancel() }
@@ -148,9 +152,9 @@ import Testing
         let result = try await emptyConfirmedTrash([listed.id, remote.id, missing.id, local.id, missing.id], in: store)
 
         #expect(result.deletedOnNAS == 1)
-        #expect(result.deletedLocally == 2)
-        #expect(result.remaining == 1)
-        #expect(try await store.repository.note(id: listed.id) != nil)
+        #expect(result.deletedLocally == 3)
+        #expect(result.remaining == 0)
+        #expect(try await store.repository.note(id: listed.id) == nil)
         #expect(try await store.repository.note(id: remote.id) == nil)
         #expect(try await store.repository.note(id: missing.id) == nil)
         #expect(try await store.repository.note(id: local.id) == nil)
@@ -183,7 +187,7 @@ import Testing
         #expect(f.server.permanentDeleteRequestCount() == 0)
     }
 
-    @Test func shiftingPagesDoNotAuthorizePurgingAnUnavailableNote() async throws {
+    @Test func unavailableTrashIsRemovedLocallyWithoutRelyingOnListPages() async throws {
         let f = try await ProductionFixture.make(); defer { f.close() }
         let store = try makeStore(f)
         defer { store.uploadTask?.cancel(); store.uploadLoop?.cancel() }
@@ -196,35 +200,21 @@ import Testing
         _ = try await store.repository.save(current)
         f.server.rejectReads(for: remoteID)
         f.server.shiftTargetBetweenListPages(remoteID)
-        let history = try await store.repository.revisions(noteID: saved.id).count
-        #expect(history > 0)
 
         let result = try await emptyConfirmedTrash([saved.id], in: store)
 
-        #expect(result.remaining == 1)
-        #expect(result.deletedLocally == 0)
-        #expect(try await store.repository.note(id: saved.id) != nil)
-        #expect(try await store.repository.revisions(noteID: saved.id).count == history)
-        #expect(try await store.repository.pendingOperations().contains { $0.noteID == saved.id })
+        #expect(result.remaining == 0)
+        #expect(result.deletedLocally == 1)
+        try await store.repository.observeRemote(current)
+        #expect(try await store.repository.note(remoteID: remoteID) == nil)
+        #expect(try await store.repository.revisions(noteID: saved.id).isEmpty)
+        #expect(try await store.repository.pendingOperations().isEmpty)
         #expect(f.server.permanentDeleteRequestCount() == 0)
-    }
 
-    @Test func incompleteListPreservesLocalCopyAfter1033() async throws {
-        let f = try await ProductionFixture.make(); defer { f.close() }
-        let store = try makeStore(f)
-        defer { store.uploadTask?.cancel(); store.uploadLoop?.cancel() }
-        var note = NoteRecord(notebookID: "book", markdown: "cached trash")
-        note.remoteID = "missing"; note.serverVersion = "v1"; note.isTrashed = true
-        let saved = try await store.repository.save(note, enqueue: false)
-        f.server.reportUnavailableForMissingNotes()
-        f.server.returnIncompleteNoteList()
-
-        let result = try await emptyConfirmedTrash([saved.id], in: store)
-
-        #expect(result.remaining == 1)
-        #expect(result.deletedLocally == 0)
-        #expect(try await store.repository.note(id: saved.id) != nil)
-        #expect(f.server.permanentDeleteRequestCount() == 0)
+        var restored = current
+        restored.isTrashed = false
+        try await store.repository.observeRemote(restored)
+        #expect(try await store.repository.note(remoteID: remoteID)?.isTrashed == false)
     }
 
     @Test func inFlightCreateDoesNotQualifyAsLocalOnly() async throws {
@@ -236,10 +226,8 @@ import Testing
         try await store.repository.beginSync(SyncAttempt(operation: operation, note: saved, html: "", source: Data()))
         try await store.repository.fail(noteID: saved.id, message: "Missing create receipt", uncertain: true)
         try await store.reload()
-        let session = try #require(await store.session(for: saved.id))
-        #expect(!store.canDeleteHeldLocalDraft(session))
         await #expect(throws: TrashDeletionError.nasUnverified) {
-            try await store.deleteHeldLocalDraft(noteID: saved.id)
+            try await deleteConfirmed(saved.id, in: store)
         }
         #expect(try await store.repository.note(id: saved.id) != nil)
     }
@@ -314,23 +302,6 @@ import Testing
         }
         #expect(f.server.deleteCount() == 0)
         #expect(try await store.repository.note(id: saved.id) != nil)
-    }
-
-    @Test func staleHoldCannotDeleteDraftWhoseUploadReturnedToPending() async throws {
-        let f = try await ProductionFixture.make(); defer { f.close() }
-        let store = try makeStore(f)
-        defer { store.uploadTask?.cancel(); store.uploadLoop?.cancel() }
-        let saved = try await store.repository.save(NoteRecord(notebookID: "book", markdown: "preserve"))
-        try await store.repository.fail(noteID: saved.id, message: "temporary error")
-        try await store.reload()
-        let session = try #require(await store.session(for: saved.id))
-        #expect(store.canDeleteHeldLocalDraft(session))
-        try await store.repository.restoreRetryableAfterNotApplied(noteID: saved.id)
-        await #expect(throws: RepositoryError.self) {
-            try await store.deleteHeldLocalDraft(noteID: saved.id)
-        }
-        #expect(try await store.repository.note(id: saved.id) != nil)
-        #expect(try await store.repository.pendingOperations().first?.state == .pending)
     }
 
     @Test func nestedMissingErrorCannotConfirmTheExactTargetIsGone() async throws {

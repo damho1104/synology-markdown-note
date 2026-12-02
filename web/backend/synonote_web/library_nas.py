@@ -114,7 +114,6 @@ class LibraryNasOperations:
         from .nas import NasError
 
         note_id = command["id"]
-        before = None
         try:
             rows = self._list(client, base, login, NOTE, "notes", 3)
             before = next((row for row in rows if row["object_id"] == note_id), None)
@@ -139,8 +138,7 @@ class LibraryNasOperations:
             if (exc.request_rejected and exc.diagnostic.get("api") == NOTE
                     and exc.diagnostic.get("method") == "get"):
                 code = exc.diagnostic.get("nas_code")
-                if code == 1054 or (code == 1033 and before is None
-                                    and self._trash_missing_from_single_page(client, base, login, note_id)):
+                if code in {1033, 1054}:
                     # The caller can remove a browser copy without a NAS write.
                     return None
             if exc.code in {"NAS_UNAVAILABLE", "NAS_API_ERROR"}:

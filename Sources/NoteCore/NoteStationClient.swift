@@ -450,9 +450,7 @@ public actor NoteStationClient {
         do {
             target = try await permanentDeleteTarget(noteID: noteID, generation: attempt)
         } catch NoteStationError.api(code: 1033) {
-            guard try await trashMissingFromSinglePage(noteID: noteID, generation: attempt) else {
-                throw NoteStationError.api(code: 1033)
-            }
+            try requireValidationConnection(attempt)
             summaries.removeValue(forKey: noteID)
             return .unavailableOnNAS
         }

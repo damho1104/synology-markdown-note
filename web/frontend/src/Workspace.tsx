@@ -599,7 +599,15 @@ export function Workspace({
   });
 
   // No NAS credential, cookie token or SID is stored in browser storage.
-  const draftPrefix = `synonote:web-draft:${JSON.stringify([status.nas_url, session.username])}:`;
+  const storageScope = JSON.stringify([status.nas_url, session.username]);
+  const draftPrefix = `synonote:web-draft:${storageScope}:`;
+  const trashDismissalPrefix = `synonote:web-trash-dismissed:${storageScope}:`;
+  const trashDismissals = useRef(new Map<string, string>());
+  const dismissedTrashVersion = useCallback((id: string) => {
+    const key = trashDismissalPrefix + id;
+    try { return localStorage.getItem(key) ?? trashDismissals.current.get(key); }
+    catch { return trashDismissals.current.get(key); }
+  }, [trashDismissalPrefix]);
   const activeKey =
     route.compose && route.notebook
       ? `new:${route.notebook}`
@@ -953,7 +961,15 @@ export function Workspace({
           draftStore(entry.storageKey, {...entry.draft, trash_observed:summary.trashed, trash_version:trashVersion});
       }
       setNotebooks(books.notebooks);
-      setNotes(all.notes);
+      setNotes(all.notes.filter(note => {
+        const dismissedVersion = dismissedTrashVersion(note.id);
+        if (!dismissedVersion) return true;
+        if (note.trashed) return dismissedVersion !== note.version;
+        const key = trashDismissalPrefix + note.id;
+        trashDismissals.current.delete(key);
+        try { localStorage.removeItem(key); } catch { /* In-memory fallback. */ }
+        return true;
+      }));
       setLibraryReady(true);
       setListError("");
       if (failureGeneration === nasFailureGeneration.current) setNasConnected(true);
@@ -968,7 +984,7 @@ export function Workspace({
       abort();
       if (!background && version === listRequestVersion.current) setListLoading(false);
     }
-  }, [draftPrefix, handleError, markNasUnavailable]);
+  }, [dismissedTrashVersion, draftPrefix, handleError, markNasUnavailable, trashDismissalPrefix]);
 
   const loadPending = useCallback(async () => {
     try {
@@ -2012,6 +2028,7 @@ export function Workspace({
     const source = entry?.draft ?? navigating.current.draft;
     const key = entry?.storageKey ?? activeDraftKey;
     if (!source || !key || !draftIsLocalOnly(source) || trashWriteBusy()) return;
+    if (action === "delete" && (route.filter !== "trash" || source.local_trash !== true)) return;
     if (!window.confirm(t(action === "keep" ? "workspace.keepBrowserDraftConfirm"
       : action === "restore" ? "workspace.restoreThisNote" : "workspace.cancelSyncDeleteConfirm",
       source.title || t("common.untitled")))) return;
@@ -2071,7 +2088,8 @@ export function Workspace({
     entry.draft.key.startsWith("note:") && !listedNoteKeys.has(entry.draft.key));
   const selectedTrashDraft = route.note && activeDraftKey ? draftRead(activeDraftKey) : null;
   const selectedTrashDetail = detail?.id === route.note ? detail : null;
-  const selectedTrash = route.note && (selectedTrashDetail ? selectedTrashDetail.trashed
+  const selectedTrash = route.filter === "trash" && route.note && (selectedTrashDetail
+    ? selectedTrashDetail.trashed && dismissedTrashVersion(route.note) !== selectedTrashDetail.version
     : remoteTrash.some(note => note.id === route.note) || offlineTrash.some(entry => entry.draft.key === activeKey));
   function applyTrashStatus(note: NoteDetail, draftKey: string) {
     const saved = draftRead(draftKey);
@@ -2100,7 +2118,7 @@ export function Workspace({
 
   async function deleteTrash(one?: {id:string; title:string; version:string}) {
     const bulk = !one;
-    if (bulk && listLoading) return;
+    if (route.filter !== "trash" || (bulk && listLoading)) return;
     if (trashWriteBusy()) {
       (bulk ? setMessage : setNoteError)(t("workspace.checkBeforeDeleting"));
       return;
@@ -2152,7 +2170,18 @@ export function Workspace({
             continue;
           }
           if (onNAS) removedOnNAS++;
-          else removedLocal++;
+          else {
+            removedLocal++;
+            if (item.version) {
+              const dismissalKey = trashDismissalPrefix + item.id;
+              try {
+                localStorage.setItem(dismissalKey, item.version);
+                trashDismissals.current.delete(dismissalKey);
+              } catch {
+                trashDismissals.current.set(dismissalKey, item.version);
+              }
+            }
+          }
           deleted.add(item.id);
           if (item.id === route.note) selectedRemoved = true;
         } catch (error) {
@@ -3063,7 +3092,7 @@ export function Workspace({
                 {selectedStored.draft.local_trash ? (
                   <div>
                     <button className="native-button" disabled={saving}
-                      onClick={() => changeLocalTrash("delete", selectedStored)}>{t("workspace.cancelSyncDeleteBrowser")}</button>
+                      onClick={() => changeLocalTrash("delete", selectedStored)}>{t("workspace.permanentlyDelete")}</button>
                     <button className="native-button" disabled={saving}
                       onClick={() => changeLocalTrash("restore", selectedStored)}>{t("workspace.restoreBrowserDraft")}</button>
                   </div>
@@ -3263,7 +3292,6 @@ export function Workspace({
                     <button className="native-button" disabled={saving} onClick={() => void recheckHeldDraft()}>{t("workspace.recheckHeldNote")}</button>
                     {canKeepBrowserDraft && <>
                       <button className="native-button" disabled={saving} onClick={() => changeLocalTrash("keep")}>{t("workspace.keepBrowserDraft")}</button>
-                      <button className="native-button" disabled={saving} onClick={() => changeLocalTrash("delete")}>{t("workspace.cancelSyncDeleteBrowser")}</button>
                     </>}
                   </div>
                 </div>

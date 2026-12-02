@@ -86,19 +86,26 @@ def install_library_routes(app, *, nas, read_nas, nas_access, csrf_guard, checke
         operation_id = str(uuid.uuid4())
         if not store.start_write(operation_id, owner, target, note_id, title, command):
             raise HTTPException(409, detail="WRITE_REVIEW_REQUIRED")
+
+        def preflight(url, login):
+            if url != base:
+                raise HTTPException(409, detail="REMOTE_CHANGED")
+            return nas.preflight_library_action(url, login, command)
+
         started = False
         try:
-            plan = read_nas(request, response, lambda url, login:
-                            nas.preflight_library_action(url, login, command))
+            plan = read_nas(request, response, preflight)
             # read_nas alone may reauthenticate: never replay the mutation through
             # it, and never retain the preflight's possibly expired SID.
             active_base, active, active_owner, active_csrf, _, _ = nas_access(request, response)
             csrf_guard(request, active_csrf)
-            if active_base != base or plan.base != base or active_owner != owner:
+            if active_base != base or active_owner != owner or (plan is not None and plan.base != base):
                 raise HTTPException(409, detail="REMOTE_CHANGED")
-            started = True
-            nas.apply_library_action(active_base, active, plan)
+            if plan is not None:
+                started = True
+                nas.apply_library_action(active_base, active, plan)
             store.finish_write(operation_id, uncertain=False)
+            return started
         except Exception as exc:
             rejected = isinstance(exc, TrashDeleteTargetUnavailable)
             try:
@@ -139,13 +146,13 @@ def install_library_routes(app, *, nas, read_nas, nas_access, csrf_guard, checke
 
     @app.delete("/api/notes/{note_id}/trash")
     def delete_trashed_note(note_id: str, request: Request, response: Response,
-                            version: str = Query(min_length=1, max_length=128)):
+                            version: str | None = Query(default=None, min_length=1, max_length=128)):
         base, _, owner, csrf, _, _ = nas_access(request, response)
         csrf_guard(request, csrf)
         checked_id(note_id)
-        if not _text(version):
+        if version is not None and not _text(version):
             raise HTTPException(422, detail="INVALID_NOTE_VERSION")
         command = {"kind": "note", "action": "permanent_delete", "id": note_id, "version": version}
-        apply_action(request, response, base=base, owner=owner, command=command,
-                     target=note_id, note_id=note_id, title=note_id)
-        return {"deleted": True}
+        deleted = apply_action(request, response, base=base, owner=owner, command=command,
+                               target=note_id, note_id=note_id, title=note_id)
+        return {"deleted": True} if deleted else {"deleted": False, "local_only": True}

@@ -564,6 +564,10 @@ final class ProductionNAS: @unchecked Sendable {
     private var inaccessibleNotes: Set<String> = []
     private var missingGetCode = 1054
     private var incompleteNoteList = false
+    private var shiftingListTarget: String?
+    func shiftTargetBetweenListPages(_ id: String) {
+        lock.lock(); defer { lock.unlock() }; shiftingListTarget = id
+    }
     private var permanentDeleteRequests = 0
     func returnIncompleteNoteList() { lock.lock(); defer { lock.unlock() }; incompleteNoteList = true }
     func permanentDeleteRequestCount() -> Int { lock.lock(); defer { lock.unlock() }; return permanentDeleteRequests }
@@ -703,6 +707,12 @@ final class ProductionNAS: @unchecked Sendable {
             return response([:], lost: lost)
         }
         if method == "list" {
+            if let id = shiftingListTarget, let note = notes[id], let offset = value("offset") as? Int {
+                let first = Note(id: "first", title: "First", parent: note.parent, html: "")
+                let last = Note(id: "last", title: "Last", parent: note.parent, html: "")
+                let rows = offset == 0 ? [first, note] : [note, last]
+                return response(["offset":offset, "total":2, "notes":[rows[offset].row]])
+            }
             if incompleteNoteList { return response(["offset":0, "total":1, "notes":[]]) }
             return response(["offset":0, "total":notes.count, "notes":notes.values.map(\.row)])
         }

@@ -139,7 +139,8 @@ class LibraryNasOperations:
             if (exc.request_rejected and exc.diagnostic.get("api") == NOTE
                     and exc.diagnostic.get("method") == "get"):
                 code = exc.diagnostic.get("nas_code")
-                if code == 1054 or (code == 1033 and before is None):
+                if code == 1054 or (code == 1033 and before is None
+                                    and self._trash_missing_from_single_page(client, base, login, note_id)):
                     # The caller can remove a browser copy without a NAS write.
                     return None
             if exc.code in {"NAS_UNAVAILABLE", "NAS_API_ERROR"}:
@@ -304,6 +305,18 @@ class LibraryNasOperations:
                 return
         _require(False)
 
+    def _trash_missing_from_single_page(self, client, base, login, note_id):
+        from .nas import NasError
+
+        # Rows can shift between offset pages without changing the total.
+        try:
+            rows = self._list(client, base, login, NOTE, "notes", 3, single_page=True)
+        except NasError as exc:
+            if exc.code not in {"NAS_UNAVAILABLE", "NAS_API_ERROR", "REMOTE_CHANGED"}:
+                raise
+            return False
+        return all(row["object_id"] != note_id for row in rows)
+
     def _verify_trash_delete(self, client, base, login, note_id, *, acknowledged):
         from .nas import NasError
 
@@ -318,18 +331,9 @@ class LibraryNasOperations:
                 # and from entries skipped by a changing paginated list.
                 if exc.request_rejected and exc.diagnostic.get("nas_code") == 1054:
                     return
-                if acknowledged and exc.request_rejected and exc.diagnostic.get("nas_code") == 1033:
-                    # This NAS can report "unavailable" after a successful
-                    # delete. It also reports 1033 for permission failures.
-                    # Require the receipt and an independent list read.
-                    try:
-                        rows = self._list(client, base, login, NOTE, "notes", 3)
-                    except NasError as list_error:
-                        if list_error.code not in {"NAS_UNAVAILABLE", "NAS_API_ERROR", "REMOTE_CHANGED"}:
-                            raise
-                    else:
-                        if all(row["object_id"] != note_id for row in rows):
-                            return
+                if (acknowledged and exc.request_rejected and exc.diagnostic.get("nas_code") == 1033
+                        and self._trash_missing_from_single_page(client, base, login, note_id)):
+                    return
                 if exc.code not in {"NAS_UNAVAILABLE", "NAS_API_ERROR", "REMOTE_CHANGED"}:
                     raise
         raise NasError("WRITE_UNCERTAIN")

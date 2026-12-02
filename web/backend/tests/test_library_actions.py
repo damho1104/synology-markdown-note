@@ -260,6 +260,39 @@ def test_trash_preflight_cannot_authorize_browser_cleanup_on_ambiguous_absence(
     assert not station.mutations and not store.pending_writes(OWNER)
 
 
+@pytest.mark.parametrize("after_delete", [False, True])
+def test_shifting_trash_list_pages_cannot_confirm_1033(
+        harness, delete_trashed_note, monkeypatch, after_delete):
+    station, store, _, _ = harness
+    station.note["recycle"] = True
+    if after_delete:
+        station.corrupt = lambda remote: remote.permanently_deleted.clear()
+    original = station.handler
+
+    def shifted(request):
+        form = parse_qs(request.content.decode())
+        if form["api"] == [NOTE] and (not after_delete or station.mutations):
+            if form["method"] == ["get"]:
+                return httpx.Response(200, json={"success": False, "error": {"code": 1033}})
+            if form["method"] == ["list"]:
+                offset = int(form["offset"][0])
+                rows = [dict(station.note, object_id="first"), station.note] if offset == 0 else [
+                    station.note, dict(station.note, object_id="last")]
+                return station.ok({"total": 2, "offset": offset, "notes": rows[offset:offset + 1]})
+        return original(request)
+
+    monkeypatch.setattr(station, "handler", shifted)
+    response = delete_trashed_note()
+
+    if after_delete:
+        assert response.status_code == 409 and response.json() == {"error": "WRITE_UNCERTAIN"}
+        assert len(station.mutations) == 1 and store.pending_writes(OWNER)[0]["status"] == "uncertain"
+    else:
+        assert response.status_code == 503 and response.json() == {"detail": "TRASH_STATUS_UNAVAILABLE"}
+        assert not station.mutations and not store.pending_writes(OWNER)
+    assert not station.permanently_deleted
+
+
 @pytest.mark.parametrize(("recycle", "status", "payload"), [
     (False, 409, {"error": "REMOTE_CHANGED"}),
     ("true", 503, {"detail": "TRASH_STATUS_UNAVAILABLE"}),

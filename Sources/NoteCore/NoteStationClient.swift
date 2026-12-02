@@ -450,11 +450,7 @@ public actor NoteStationClient {
         do {
             target = try await permanentDeleteTarget(noteID: noteID, generation: attempt)
         } catch NoteStationError.api(code: 1033) {
-            // An unavailable note may still exist. A complete fresh list can
-            // authorize removal of the Mac copy only, without a NAS write.
-            let rows = try await list(api: Self.noteAPI, cap: 3, minimum: 2, key: "notes", identity: "object_id")
-            try requireValidationConnection(attempt)
-            guard !rows.contains(where: { $0["object_id"] as? String == noteID }) else {
+            guard try await trashMissingFromSinglePage(noteID: noteID, generation: attempt) else {
                 throw NoteStationError.api(code: 1033)
             }
             summaries.removeValue(forKey: noteID)
@@ -502,14 +498,22 @@ public actor NoteStationClient {
                 throw NoteStationError.invalidResponse
             }
         } catch NoteStationError.api(code: 1033) {
-            // Some NAS versions return "unavailable" after acknowledged deletion.
-            // This only confirms removal together with a full list that omits the ID.
-            let listed = try await notes()
-            try requireValidationConnection(attempt)
-            guard !listed.contains(where: { $0.id == noteID }) else { throw NoteStationError.invalidResponse }
+            // Acknowledgement and absence from a single complete list response
+            // also cover servers that return 1033 after a successful delete.
+            guard try await trashMissingFromSinglePage(noteID: noteID, generation: attempt) else {
+                throw NoteStationError.invalidResponse
+            }
         }
         summaries.removeValue(forKey: noteID)
         return .deletedOnNAS
+    }
+
+    private func trashMissingFromSinglePage(noteID: String, generation: UUID) async throws -> Bool {
+        // A stable total does not prevent a row moving between offset pages.
+        let rows = try await list(api: Self.noteAPI, cap: 3, minimum: 2, key: "notes",
+                                  identity: "object_id", singlePage: true)
+        try requireValidationConnection(generation)
+        return !rows.contains { $0["object_id"] as? String == noteID }
     }
 
     private func permanentDeleteTarget(noteID: String, generation: UUID) async throws -> [String: Any]? {
@@ -945,7 +949,8 @@ public actor NoteStationClient {
         return try responseData(bytes, allowsEmptyData: allowsEmptyData, acceptsBatchResults: acceptsBatchResults)
     }
 
-    private func list(api: String, cap: Int, minimum: Int, key: String, identity: String, params: [String: Any] = [:]) async throws -> [[String: Any]] {
+    private func list(api: String, cap: Int, minimum: Int, key: String, identity: String,
+                      params: [String: Any] = [:], singlePage: Bool = false) async throws -> [[String: Any]] {
         var result: [[String: Any]] = []
         var seen = Set<String>()
         var expectedTotal: Int?
@@ -968,7 +973,7 @@ public actor NoteStationClient {
             }
             result.append(contentsOf: rows)
             if result.count == total { return result }
-            guard !rows.isEmpty else { throw NoteStationError.invalidResponse }
+            guard !singlePage, !rows.isEmpty else { throw NoteStationError.invalidResponse }
         }
     }
 

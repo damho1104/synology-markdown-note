@@ -1,5 +1,9 @@
 <h1 align="center">Synology Markdown Note</h1>
 
+<p align="center">
+  <img src="docs/images/social-preview.png" alt="Synology Markdown Note — macOS, 웹, CLI에서 Note Station 메모를 Markdown으로 편집" width="960">
+</p>
+
 <div align="center">
 
 **Synology Note Station의 노트를 Markdown으로 작성하고 관리하는 macOS 앱·웹·CLI입니다.**

@@ -1,5 +1,9 @@
 <h1 align="center">Synology Markdown Note</h1>
 
+<p align="center">
+  <img src="docs/images/social-preview.png" alt="Synology Markdown Note — Markdown editing for Note Station on macOS, web, and CLI" width="960">
+</p>
+
 <div align="center">
 
 **A macOS app, web client, and CLI for writing and managing Synology Note Station notes in Markdown.**
